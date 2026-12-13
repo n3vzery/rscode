@@ -235,8 +235,12 @@ fn terminal_encoding(verbose: bool) -> String {
             }
             // Node's `exec` runs it through cmd.exe, which finds chcp.com; Command only adds `.exe`.
             let mut command = Command::new("chcp.com");
-            // CREATE_NO_WINDOW: chcp.com is a console program, it would flash a console window on Windows.
-            exthost::hide_console(&mut command);
+            // chcp reports the code page of the console it runs in, so with one attached it must inherit it;
+            // without one, CREATE_NO_WINDOW stops a console window flashing.
+            // SAFETY: GetConsoleWindow takes no arguments and returns a handle or null; no pointers pass.
+            if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
+                exthost::hide_console(&mut command);
+            }
             let stdout = command.output().map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
             if verbose && !stdout.is_empty() {
                 println!("Output from \"chcp\" command is: {stdout}");

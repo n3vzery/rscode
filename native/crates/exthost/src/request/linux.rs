@@ -46,7 +46,6 @@ pub(super) fn send(options: &Request, proxy: Option<&SessionProxy>, proxy_author
 /// the machine, and a header may carry a token.
 fn command(options: &Request, proxy: Option<&SessionProxy>, headers: Option<&Path>) -> Command {
     let mut curl = Command::new("curl");
-    // CREATE_NO_WINDOW: curl.exe is a console program, each request would flash a console window on Windows.
     crate::hide_console(&mut curl);
     // NSURLSession's timeout is an idle timeout: give up when no byte arrived for that long.
     let idle = options.timeout.as_secs().max(1).to_string();

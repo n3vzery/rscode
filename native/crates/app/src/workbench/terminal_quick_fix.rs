@@ -192,7 +192,6 @@ impl Workbench {
             #[cfg(windows)]
             let listing = {
                 let mut command = std::process::Command::new("netstat");
-                // CREATE_NO_WINDOW: netstat.exe is a console program, it would flash a console window on Windows.
                 exthost::hide_console(&mut command);
                 command.arg("-ano").output().ok()?
             };
