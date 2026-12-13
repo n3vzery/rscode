@@ -190,7 +190,12 @@ impl Workbench {
             #[cfg(unix)]
             let listing = std::process::Command::new("lsof").args(["-nP", "-iTCP", "-sTCP:LISTEN"]).output().ok()?;
             #[cfg(windows)]
-            let listing = std::process::Command::new("netstat").arg("-ano").output().ok()?;
+            let listing = {
+                let mut command = std::process::Command::new("netstat");
+                // CREATE_NO_WINDOW: netstat.exe is a console program, it would flash a console window on Windows.
+                exthost::hide_console(&mut command);
+                command.arg("-ano").output().ok()?
+            };
             let listing = String::from_utf8_lossy(&listing.stdout).into_owned();
             let line = listing.lines().find(|line| line.contains(&port) && !line.trim().is_empty())?;
             let pid = capture_pid(line)?;
