@@ -121,7 +121,10 @@ fn the_title_bar_menus_toggle_the_command_center_and_the_layout_controls(cx: &mu
     workbench.update(cx, |workbench, _| workbench.extension_development = true);
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), "[Extension Development Host] notes.txt");
     workbench.update(cx, |workbench, _| workbench.extension_development = false);
-    right_click(title, cx);
+    // titlebarpart.css `.has-center`: the plain title sits in the flex center between the growing left and right
+    // areas, so the menu bar's minimum width can push it off the window's exact center; click the title itself.
+    let plain_title = cx.debug_bounds("window-title").expect("the window title is drawn");
+    right_click(plain_title.center(), cx);
     let titles = menu_titles(&workbench, cx);
     assert_eq!(titles[0], "notes.txt");
     assert_eq!(titles[path_items + 1..], ["Command Center", "Layout Controls [x]"]);
