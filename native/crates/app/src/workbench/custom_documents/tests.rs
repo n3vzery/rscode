@@ -262,6 +262,47 @@ fn a_workspace_association_wins_over_a_user_one_of_the_same_length(cx: &mut Test
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Not upstream: the all-files (`*`) association is the default where its editor can open the resource, a
+/// per-extension association (a longer glob) overrides it, and where the global editor cannot open the resource
+/// the natural default stands instead of forcing it.
+#[gpui::test]
+fn an_all_files_association_applies_is_overridden_per_extension_and_falls_back(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let editor = |id: &str, patterns: Value| json!({ "id": id, "displayName": id, "providerDisplayName": "Test", "selector": patterns, "priority": { "editor": "option", "diff": "explicit" } });
+    let editors = json!({ "editors": [
+        editor("test.markdownEditor", json!([{ "filenamePattern": "*.md" }, { "filenamePattern": "*.bin" }])),
+        editor(VIEW_TYPE, json!([{ "filenamePattern": "*.bin" }])),
+    ] });
+    workbench.update(cx, |workbench, _| {
+        workbench.profile_storage.lock().unwrap().set("memento/customEditors", editors.to_string());
+        workbench.restore_custom_editors_memento();
+        workbench.update_setting("workbench.editorAssociations", json!({ "*": "test.markdownEditor", "*.bin": VIEW_TYPE }));
+    });
+    let editor_for = |cx: &mut VisualTestContext, name: &str| workbench.read_with(cx, |workbench, _| workbench.custom_editor_for("file", &dir.join("folder").join(name)));
+    assert_eq!(editor_for(cx, "readme.md").as_deref(), Some("test.markdownEditor"), "the all-files association applies");
+    assert_eq!(editor_for(cx, "a.bin").as_deref(), Some(VIEW_TYPE), "the per-extension association overrides it");
+    assert_eq!(editor_for(cx, "main.rs"), None, "the global editor cannot open a .rs file, so the text editor stands");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Not upstream: configuring the all-files default writes the `*` association and keeps the others, and picking
+/// the text editor removes `*` again.
+#[gpui::test]
+fn configuring_the_all_files_default_writes_and_removes_the_star_association(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let associations = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.setting("workbench.editorAssociations"));
+    workbench.update(cx, |workbench, _| {
+        workbench.update_setting("workbench.editorAssociations", json!({ "*.md": "test.markdownEditor" }));
+        workbench.set_default_editor_for_all_files(VIEW_TYPE);
+    });
+    assert_eq!(associations(cx), json!({ "*.md": "test.markdownEditor", "*": VIEW_TYPE }));
+    workbench.update(cx, |workbench, _| workbench.set_default_editor_for_all_files("default"));
+    assert_eq!(associations(cx), json!({ "*.md": "test.markdownEditor" }), "the text editor is the natural default");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// editorResolverService.ts `moveExistingEditorForResource` and customEditors.ts `singlePerResource`: opening a
 /// custom document open in another group moves its editor here, or with `supportsMultipleEditorsPerDocument` opens
 /// a second one; as tab schemes of the first group, then of the active second.

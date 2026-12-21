@@ -24,6 +24,9 @@ use crate::quick_input::{Entry, Event, Item, Kind, QuickInput};
 /// `DEFAULT_EDITOR_ASSOCIATION.id`: the text editor.
 pub(super) const TEXT_EDITOR_ID: &str = "default";
 const CONFIGURE_DEFAULT_ID: &str = "promptOpenWith.configureDefault";
+/// Not upstream: the all-files entry of the open with picker, and the association glob it writes.
+const CONFIGURE_ALL_ID: &str = "promptOpenWith.configureDefaultForAllFiles";
+const ALL_FILES_PATTERN: &str = "*";
 const ASSOCIATIONS_SETTING: &str = "workbench.editorAssociations";
 const DIFF_ASSOCIATIONS_SETTING: &str = "workbench.diffEditorAssociations";
 
@@ -93,6 +96,8 @@ pub struct OpenWithPicker {
     current: String,
     ids: Vec<String>,
     configure_default: bool,
+    /// The configure picker writes the all-files association (`*`) instead of the extension's glob.
+    configure_all: bool,
     reopen: bool,
     /// Opened from the empty editor hint, which offers the picked editor first next time.
     pub(super) remember_untitled_editor: bool,
@@ -703,7 +708,24 @@ impl Workbench {
     /// `getAssociationsForResourceByType`: a diff takes `workbench.diffEditorAssociations`, else the editor
     /// associations whose editor is not `explicit` for diffs; the longest glob first.
     fn matching_associations(&self, matches: &impl Fn(&str) -> bool, diff: bool) -> Vec<(String, String)> {
-        let matching = |setting| self.associations(setting).into_iter().filter(|(pattern, _)| matches(pattern)).collect::<Vec<_>>();
+        // Not upstream: an all-files (`*`) association applies only where its editor can open the resource, one of
+        // its contribution patterns matching, the text editor always. Elsewhere the natural default stands, so a
+        // global Markdown editor is never forced onto a `.rs` file. A specific glob keeps upstream behavior.
+        let matching = |setting| {
+            let associations: Vec<(String, String)> = self.associations(setting).into_iter().filter(|(pattern, _)| matches(pattern)).collect();
+            if !associations.iter().any(|(pattern, view_type)| pattern == ALL_FILES_PATTERN && view_type != TEXT_EDITOR_ID) {
+                return associations;
+            }
+            let contributions = self.editor_contributions();
+            associations
+                .into_iter()
+                .filter(|(pattern, view_type)| {
+                    pattern != ALL_FILES_PATTERN
+                        || view_type == TEXT_EDITOR_ID
+                        || contributions.iter().any(|contribution| &contribution.view_type == view_type && contribution.patterns.iter().any(|pattern| matches(pattern)))
+                })
+                .collect()
+        };
         if !diff {
             return matching(ASSOCIATIONS_SETTING);
         }
@@ -730,8 +752,17 @@ impl Workbench {
     }
 
     pub(super) fn show_open_with_picker(&mut self, resource: Value, current: String, configure_default: bool, reopen: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_open_with_picker_scoped(resource, current, configure_default, false, reopen, window, cx);
+    }
+
+    fn show_open_with_picker_scoped(&mut self, resource: Value, current: String, configure_default: bool, configure_all: bool, reopen: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Ok((scheme, path)) = uri_parts(&resource) else { return };
         let (default_id, pattern) = self.default_editor(scheme, &path, true, false);
+        // The all-files configure picker marks the editor the `*` association names, the text editor when there is none.
+        let default_id = match configure_all {
+            true => self.editor_associations().into_iter().find(|(pattern, _)| pattern == ALL_FILES_PATTERN).map_or_else(|| TEXT_EDITOR_ID.to_owned(), |(_, view_type)| view_type),
+            false => default_id,
+        };
         let mut entries = Vec::new();
         let mut ids = Vec::new();
         // openWithEditorPicker.ts `getEditorPicks`: an untitled resource lists the editors that can open it.
@@ -750,21 +781,28 @@ impl Workbench {
             entries.push(Entry::Item(Item { handle: ids.len() as i64, label, description, detail: Some(detail), ..Item::default() }));
             ids.push(id);
         }
-        if !configure_default && path.extension().is_some() {
+        if !configure_default && scheme != "untitled" {
             entries.push(Entry::Separator(None));
-            let label = crate::nls::localize_args("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.configureDefault", "Configure default editor for '{0}'...", &[&pattern]);
+            if path.extension().is_some() {
+                let label = crate::nls::localize_args("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.configureDefault", "Configure default editor for '{0}'...", &[&pattern]);
+                entries.push(Entry::Item(Item { handle: ids.len() as i64, label, ..Item::default() }));
+                ids.push(CONFIGURE_DEFAULT_ID.to_owned());
+            }
+            // Not upstream: configure the default for every file, a per-extension association still overriding it.
+            let label = crate::nls::localize_key(Some("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.configureDefaultForAllFiles"), "Configure default editor for all files...").into_owned();
             entries.push(Entry::Item(Item { handle: ids.len() as i64, label, ..Item::default() }));
-            ids.push(CONFIGURE_DEFAULT_ID.to_owned());
+            ids.push(CONFIGURE_ALL_ID.to_owned());
         }
         let basename = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let mut input = QuickInput::new(0, Kind::QuickPick);
-        input.placeholder = Some(match configure_default {
-            true => crate::nls::localize_args("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.updateDefaultPlaceHolder", "Select new default editor for '{0}'", &[&pattern]),
-            false => crate::nls::localize_args("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.placeHolder", "Select editor for '{0}'", &[&basename]),
+        input.placeholder = Some(match (configure_default, configure_all) {
+            (true, true) => crate::nls::localize_key(Some("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.updateDefaultForAllFilesPlaceHolder"), "Select new default editor for all files").into_owned(),
+            (true, false) => crate::nls::localize_args("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.updateDefaultPlaceHolder", "Select new default editor for '{0}'", &[&pattern]),
+            (false, _) => crate::nls::localize_args("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.placeHolder", "Select editor for '{0}'", &[&basename]),
         });
         input.can_accept_in_background = true;
         input.set_items(entries);
-        let id = self.quick_inputs.add(input, Owner::OpenWith(OpenWithPicker { resource, current, ids, configure_default, reopen, remember_untitled_editor: false }));
+        let id = self.quick_inputs.add(input, Owner::OpenWith(OpenWithPicker { resource, current, ids, configure_default, configure_all, reopen, remember_untitled_editor: false }));
         self.show_quick_input(id, window, cx);
         self.flush_quick_input_events(window, cx);
     }
@@ -781,7 +819,12 @@ impl Workbench {
                 if editor_id == CONFIGURE_DEFAULT_ID {
                     return self.show_open_with_picker(picker.resource, picker.current, true, picker.reopen, window, cx);
                 }
-                if picker.configure_default {
+                if editor_id == CONFIGURE_ALL_ID {
+                    return self.show_open_with_picker_scoped(picker.resource, picker.current, true, true, picker.reopen, window, cx);
+                }
+                if picker.configure_all {
+                    self.set_default_editor_for_all_files(editor_id);
+                } else if picker.configure_default {
                     self.set_default_editor(&picker.resource, editor_id, false);
                 }
                 match picker.reopen {
@@ -820,6 +863,23 @@ impl Workbench {
         }
         associations.insert(pattern, json!(editor_id));
         self.update_setting(setting, Value::Object(associations));
+    }
+
+    /// Not upstream: the all-files default is the `*` association, the other associations kept, so a per-extension
+    /// one (a longer glob) still overrides it. The text editor is the natural default, so picking it removes `*`.
+    pub(super) fn set_default_editor_for_all_files(&mut self, editor_id: &str) {
+        let mut associations = match self.setting(ASSOCIATIONS_SETTING) {
+            Value::Object(associations) => associations,
+            _ => serde_json::Map::new(),
+        };
+        if editor_id == TEXT_EDITOR_ID {
+            if associations.remove(ALL_FILES_PATTERN).is_some() {
+                self.update_setting(ASSOCIATIONS_SETTING, Value::Object(associations));
+            }
+            return;
+        }
+        associations.insert(ALL_FILES_PATTERN.to_owned(), json!(editor_id));
+        self.update_setting(ASSOCIATIONS_SETTING, Value::Object(associations));
     }
 
     /// `workbench.editorAssociations` as glob and editor id, the longest glob first.
