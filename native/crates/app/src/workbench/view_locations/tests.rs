@@ -189,9 +189,36 @@ fn terminal_moved_into_output_opens_there_after_output_moves_out(cx: &mut TestAp
         workbench.open_panel_view(crate::workbench::terminal_view::TERMINAL_VIEW_ID, cx);
     });
     cx.run_until_parked();
-    assert!(workbench.read_with(cx, |workbench, _| workbench.part_tabs(Part::Panel).iter().any(|tab| tab.id == crate::workbench::output_view::OUTPUT_VIEW_ID)));
+    // viewContainerModel.ts `updateContainerInfo`: the kept tab is titled after the view it holds.
+    let tab = workbench.read_with(cx, |workbench, _| workbench.part_tabs(Part::Panel).into_iter().find(|tab| tab.id == crate::workbench::output_view::OUTPUT_VIEW_ID).map(|tab| (tab.title, tab.view)));
+    assert_eq!(tab, Some(("Terminal", crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
     assert!(workbench.read_with(cx, |workbench, _| workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+}
+
+/// Clicking the kept Output tab, and dragging it to reorder, show the container itself: neither follows the
+/// moved Output view to the Explorer.
+#[gpui::test]
+fn kept_output_tab_click_and_drag_reorder_show_the_container(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.move_view_to_container(crate::workbench::output_view::OUTPUT_VIEW_ID, EXPLORER_CONTAINER, cx);
+        workbench.move_view_to_container(crate::workbench::terminal_view::TERMINAL_VIEW_ID, crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        workbench.side_bar_view = SideBarView::Search;
+        workbench.show_view_container(MARKERS_CONTAINER_ID, cx);
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_container_tab(crate::workbench::output_view::OUTPUT_VIEW_ID, window, cx));
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Search && workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+    workbench.update(cx, |workbench, cx| workbench.show_view_container(MARKERS_CONTAINER_ID, cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| workbench.drop_composite(crate::workbench::output_view::OUTPUT_VIEW_ID, Part::Panel, Some((MARKERS_CONTAINER_ID, true)), window, cx));
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Search && workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
 }
 
 #[gpui::test]

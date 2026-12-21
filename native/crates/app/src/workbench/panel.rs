@@ -237,7 +237,7 @@ impl Workbench {
 
     /// A container's tab: its own view opens it, unless that view moved out and other views hold the container,
     /// which then shows as itself instead of following the moved view.
-    fn open_container_tab(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_container_tab(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         match self.panel.views.iter().find(|view| view.id == id).filter(|_| self.moved_panel_view(id).is_none()) {
             Some(view) => (view.open)(self, window, cx),
             None => self.show_view_container(id, cx),
@@ -369,7 +369,7 @@ impl Workbench {
     }
 
     /// The part's composite bar items, pinned or not (`visibleItems`): the built-in containers by registration order
-    /// while their view is in them, then the generated ones.
+    /// while any view is in them, then the generated ones.
     pub(super) fn part_composites(&self, part: Part) -> Vec<CompositeTab> {
         let tabs = self.part_containers(part).into_iter().filter(|tab| self.panel_tab_visible(tab)).collect();
         self.in_bar_order(part, tabs, |tab| tab.id)
@@ -379,13 +379,19 @@ impl Workbench {
     fn part_containers(&self, part: Part) -> Vec<CompositeTab> {
         let mut tabs = Vec::new();
         for view in &self.panel.views {
+            if self.container_location(view.id) != part {
+                continue;
+            }
             // A container stays while any view is in it: Terminal moved into Output, whose own view moved out,
             // still opens there instead of falling back to the first tab.
             let present = self.views_in(view.id);
-            if self.container_location(view.id) == part && !present.is_empty() {
-                let tab_view = present.iter().find(|in_container| in_container.id == view.view_id).map_or(present[0].id, |_| view.view_id);
-                tabs.push(CompositeTab { id: view.id, title: super::activity_bar_menu::composite_label(view.id, view.title), view: tab_view });
-            }
+            let Some(first) = present.first() else { continue };
+            let own_view_present = present.iter().any(|in_container| in_container.id == view.view_id);
+            let tab_view = if own_view_present { view.view_id } else { first.id };
+            // viewContainerModel.ts `updateContainerInfo`: with its own view gone, the tab is titled after the
+            // first view it holds, as upstream titles it after that view's containerTitle or name.
+            let title = if own_view_present { super::activity_bar_menu::composite_label(view.id, view.title) } else { first.name };
+            tabs.push(CompositeTab { id: view.id, title, view: tab_view });
         }
         // viewsExtensionPoint.ts: an extension's panel containers order after the built-in ones and `hideIfEmpty`.
         let when_context = self.view_when_context();
