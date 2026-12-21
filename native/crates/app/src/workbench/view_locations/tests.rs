@@ -177,6 +177,23 @@ fn problems_moved_into_the_explorer_leaves_the_panel_and_opens_there(cx: &mut Te
     assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Explorer && workbench.panel_view_visible(MARKERS_CONTAINER_ID)));
 }
 
+/// The Terminal moved into the Output container, whose own view moved to the Explorer: the Output container
+/// still holds a view, so opening the Terminal shows it there instead of falling back to Problems.
+#[gpui::test]
+fn terminal_moved_into_output_opens_there_after_output_moves_out(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.move_view_to_container(crate::workbench::output_view::OUTPUT_VIEW_ID, EXPLORER_CONTAINER, cx);
+        workbench.move_view_to_container(crate::workbench::terminal_view::TERMINAL_VIEW_ID, crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        workbench.open_panel_view(crate::workbench::terminal_view::TERMINAL_VIEW_ID, cx);
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.part_tabs(Part::Panel).iter().any(|tab| tab.id == crate::workbench::output_view::OUTPUT_VIEW_ID)));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+}
+
 #[gpui::test]
 fn a_view_alone_in_a_new_side_bar_entry_is_not_offered_another_one(cx: &mut TestAppContext) {
     let profile = Arc::new(Mutex::new(Storage::in_memory()));
