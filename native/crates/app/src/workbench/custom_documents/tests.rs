@@ -283,13 +283,16 @@ fn an_all_files_association_applies_is_overridden_per_extension_and_falls_back(c
     assert_eq!(editor_for(cx, "readme.md").as_deref(), Some("test.markdownEditor"), "the all-files association applies");
     assert_eq!(editor_for(cx, "a.bin").as_deref(), Some(VIEW_TYPE), "the per-extension association overrides it");
     assert_eq!(editor_for(cx, "main.rs"), None, "the global editor cannot open a .rs file, so the text editor stands");
+    workbench.update(cx, |workbench, _| workbench.update_setting("workbench.editorAssociations", json!({ "*": "default", "*.bin": VIEW_TYPE })));
+    assert_eq!(editor_for(cx, "readme.md"), None, "the text editor for all files beats the natural markdown default");
+    assert_eq!(editor_for(cx, "a.bin").as_deref(), Some(VIEW_TYPE), "the per-extension association still overrides it");
     let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Not upstream: configuring the all-files default writes the `*` association and keeps the others, and picking
-/// the text editor removes `*` again.
+/// the text editor writes it too, so a file with a natural custom default still opens as text.
 #[gpui::test]
-fn configuring_the_all_files_default_writes_and_removes_the_star_association(cx: &mut TestAppContext) {
+fn configuring_the_all_files_default_writes_the_star_association(cx: &mut TestAppContext) {
     let dir = scratch();
     let (workbench, _receiver, cx) = open(cx, &dir);
     let associations = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.setting("workbench.editorAssociations"));
@@ -299,7 +302,7 @@ fn configuring_the_all_files_default_writes_and_removes_the_star_association(cx:
     });
     assert_eq!(associations(cx), json!({ "*.md": "test.markdownEditor", "*": VIEW_TYPE }));
     workbench.update(cx, |workbench, _| workbench.set_default_editor_for_all_files("default"));
-    assert_eq!(associations(cx), json!({ "*.md": "test.markdownEditor" }), "the text editor is the natural default");
+    assert_eq!(associations(cx), json!({ "*.md": "test.markdownEditor", "*": "default" }), "the text editor for all files is written, not removed");
     let _ = std::fs::remove_dir_all(dir);
 }
 

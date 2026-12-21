@@ -866,18 +866,13 @@ impl Workbench {
     }
 
     /// Not upstream: the all-files default is the `*` association, the other associations kept, so a per-extension
-    /// one (a longer glob) still overrides it. The text editor is the natural default, so picking it removes `*`.
+    /// one (a longer glob) still overrides it. The text editor is written too, not removed: without `*` a file
+    /// with a natural custom default, a `.md` say, would keep that editor instead of opening as text.
     pub(super) fn set_default_editor_for_all_files(&mut self, editor_id: &str) {
         let mut associations = match self.setting(ASSOCIATIONS_SETTING) {
             Value::Object(associations) => associations,
             _ => serde_json::Map::new(),
         };
-        if editor_id == TEXT_EDITOR_ID {
-            if associations.remove(ALL_FILES_PATTERN).is_some() {
-                self.update_setting(ASSOCIATIONS_SETTING, Value::Object(associations));
-            }
-            return;
-        }
         associations.insert(ALL_FILES_PATTERN.to_owned(), json!(editor_id));
         self.update_setting(ASSOCIATIONS_SETTING, Value::Object(associations));
     }
