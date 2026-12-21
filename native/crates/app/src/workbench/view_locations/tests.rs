@@ -209,7 +209,13 @@ fn kept_output_tab_click_and_drag_reorder_show_the_container(cx: &mut TestAppCon
         workbench.show_view_container(MARKERS_CONTAINER_ID, cx);
     });
     cx.run_until_parked();
-    workbench.update_in(cx, |workbench, window, cx| workbench.open_container_tab(crate::workbench::output_view::OUTPUT_VIEW_ID, window, cx));
+    // The click focuses the kept container's content: typing goes to the Terminal, not where it was.
+    let focused = workbench.update_in(cx, |workbench, window, cx| {
+        window.focus(&workbench.outline_pane.focus, cx);
+        workbench.open_container_tab(crate::workbench::output_view::OUTPUT_VIEW_ID, window, cx);
+        workbench.terminal_view.focus.is_focused(window)
+    });
+    assert!(focused);
     cx.run_until_parked();
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
     assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Search && workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
@@ -219,6 +225,24 @@ fn kept_output_tab_click_and_drag_reorder_show_the_container(cx: &mut TestAppCon
     cx.run_until_parked();
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
     assert!(workbench.read_with(cx, |workbench, _| workbench.side_bar_view == SideBarView::Search && workbench.panel_view_visible(crate::workbench::terminal_view::TERMINAL_VIEW_ID)));
+}
+
+/// The kept Output container holds empty Test Results first and Terminal second: the `hideIfEmpty` first view
+/// does not hide the tab, and the container stays the panel's active one.
+#[gpui::test]
+fn kept_container_tab_stays_visible_behind_an_empty_hide_if_empty_view(cx: &mut TestAppContext) {
+    let profile = Arc::new(Mutex::new(Storage::in_memory()));
+    let (workbench, cx) = open(profile, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.move_view_to_container(crate::workbench::output_view::OUTPUT_VIEW_ID, EXPLORER_CONTAINER, cx);
+        workbench.move_view_to_container("workbench.panel.testResults.view", crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        workbench.move_view_to_container(crate::workbench::terminal_view::TERMINAL_VIEW_ID, crate::workbench::output_view::OUTPUT_VIEW_ID, cx);
+        assert!(workbench.testing.results.is_empty());
+        workbench.open_panel_view(crate::workbench::terminal_view::TERMINAL_VIEW_ID, cx);
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.part_tabs(Part::Panel).iter().any(|tab| tab.id == crate::workbench::output_view::OUTPUT_VIEW_ID)));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.active_container_in(Part::Panel)), Some(crate::workbench::output_view::OUTPUT_VIEW_ID));
 }
 
 #[gpui::test]

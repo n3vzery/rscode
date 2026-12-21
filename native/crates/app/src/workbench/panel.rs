@@ -240,7 +240,12 @@ impl Workbench {
     pub(super) fn open_container_tab(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         match self.panel.views.iter().find(|view| view.id == id).filter(|_| self.moved_panel_view(id).is_none()) {
             Some(view) => (view.open)(self, window, cx),
-            None => self.show_view_container(id, cx),
+            // `openPaneComposite(id, true)`: the kept container shows and its content takes the focus, as a
+            // view's own open does, instead of leaving typing where it was.
+            None => {
+                self.show_view_container(id, cx);
+                self.focus_pane_composite(self.container_location(id), window, cx);
+            }
         }
     }
 
@@ -365,7 +370,10 @@ impl Workbench {
     }
 
     fn panel_tab_visible(&self, tab: &CompositeTab) -> bool {
-        self.panel.views.iter().find(|view| view.view_id == tab.view).is_none_or(|view| (view.visible)(self))
+        let eligible = |view_id: &str| self.panel.views.iter().find(|view| view.view_id == view_id).is_none_or(|view| (view.visible)(self));
+        // A kept container's tab is titled after its first held view, but a `hideIfEmpty` first view (empty
+        // Test Results) must not hide the tab while another held view (Terminal) shows.
+        eligible(tab.view) || self.views_in(tab.id).iter().any(|view| eligible(view.id))
     }
 
     /// The part's composite bar items, pinned or not (`visibleItems`): the built-in containers by registration order
