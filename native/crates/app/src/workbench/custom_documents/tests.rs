@@ -306,6 +306,24 @@ fn configuring_the_all_files_default_writes_the_star_association(cx: &mut TestAp
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A named untitled file keeps its per-extension configure entry; the all-files entry is for real files only.
+#[gpui::test]
+fn a_named_untitled_file_keeps_its_extension_configure_entry(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let resource = json!({ "scheme": "untitled", "path": "/draft.md" });
+    workbench.update_in(cx, |workbench, window, cx| workbench.show_open_with_picker(resource, "default".into(), false, true, window, cx));
+    let labels = workbench.read_with(cx, |workbench, _| {
+        workbench.quick_inputs.current().unwrap().items().iter().filter_map(|entry| match entry {
+            crate::quick_input::Entry::Item(item) => Some(item.label.clone()),
+            _ => None,
+        }).collect::<Vec<_>>()
+    });
+    assert!(labels.iter().any(|label| label == "Configure default editor for '*.md'..."), "{labels:?}");
+    assert!(!labels.iter().any(|label| label == "Configure default editor for all files..."), "{labels:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// editorResolverService.ts `moveExistingEditorForResource` and customEditors.ts `singlePerResource`: opening a
 /// custom document open in another group moves its editor here, or with `supportsMultipleEditorsPerDocument` opens
 /// a second one; as tab schemes of the first group, then of the active second.

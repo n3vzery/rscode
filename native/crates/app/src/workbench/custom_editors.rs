@@ -781,17 +781,19 @@ impl Workbench {
             entries.push(Entry::Item(Item { handle: ids.len() as i64, label, description, detail: Some(detail), ..Item::default() }));
             ids.push(id);
         }
-        if !configure_default && scheme != "untitled" {
+        if !configure_default && (scheme != "untitled" || path.extension().is_some()) {
             entries.push(Entry::Separator(None));
             if path.extension().is_some() {
                 let label = crate::nls::localize_args("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.configureDefault", "Configure default editor for '{0}'...", &[&pattern]);
                 entries.push(Entry::Item(Item { handle: ids.len() as i64, label, ..Item::default() }));
                 ids.push(CONFIGURE_DEFAULT_ID.to_owned());
             }
-            // Not upstream: configure the default for every file, a per-extension association still overriding it.
-            let label = crate::nls::localize_key(Some("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.configureDefaultForAllFiles"), "Configure default editor for all files...").into_owned();
-            entries.push(Entry::Item(Item { handle: ids.len() as i64, label, ..Item::default() }));
-            ids.push(CONFIGURE_ALL_ID.to_owned());
+            if scheme != "untitled" {
+                // Not upstream: configure the default for every file, a per-extension association still overriding it.
+                let label = crate::nls::localize_key(Some("vs/workbench/services/editor/browser/openWithEditorPicker#promptOpenWith.configureDefaultForAllFiles"), "Configure default editor for all files...").into_owned();
+                entries.push(Entry::Item(Item { handle: ids.len() as i64, label, ..Item::default() }));
+                ids.push(CONFIGURE_ALL_ID.to_owned());
+            }
         }
         let basename = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let mut input = QuickInput::new(0, Kind::QuickPick);
