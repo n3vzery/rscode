@@ -269,7 +269,7 @@ fn a_workspace_association_wins_over_a_user_one_of_the_same_length(cx: &mut Test
 fn an_all_files_association_applies_is_overridden_per_extension_and_falls_back(cx: &mut TestAppContext) {
     let dir = scratch();
     let (workbench, _receiver, cx) = open(cx, &dir);
-    let editor = |id: &str, patterns: Value| json!({ "id": id, "displayName": id, "providerDisplayName": "Test", "selector": patterns, "priority": { "editor": "option", "diff": "explicit" } });
+    let editor = |id: &str, patterns: Value| json!({ "id": id, "displayName": id, "providerDisplayName": "Test", "selector": patterns, "priority": { "editor": "default", "diff": "explicit" } });
     let editors = json!({ "editors": [
         editor("test.markdownEditor", json!([{ "filenamePattern": "*.md" }, { "filenamePattern": "*.bin" }])),
         editor(VIEW_TYPE, json!([{ "filenamePattern": "*.bin" }])),
@@ -303,6 +303,46 @@ fn configuring_the_all_files_default_writes_the_star_association(cx: &mut TestAp
     assert_eq!(associations(cx), json!({ "*.md": "test.markdownEditor", "*": VIEW_TYPE }));
     workbench.update(cx, |workbench, _| workbench.set_default_editor_for_all_files("default"));
     assert_eq!(associations(cx), json!({ "*.md": "test.markdownEditor", "*": "default" }), "the text editor for all files is written, not removed");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Not upstream: configuring one extension while the all-files rule wins writes that extension's glob and leaves
+/// the all-files rule for the other files; the picker entry names the extension, not `*`.
+#[gpui::test]
+fn configuring_one_extension_over_the_all_files_default_keeps_the_all_files_rule(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let resource = json!({ "scheme": "file", "path": dir.join("folder/readme.md").to_string_lossy() });
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("workbench.editorAssociations", json!({ "*": "default" }));
+        workbench.show_open_with_picker(resource.clone(), "default".into(), false, true, window, cx);
+    });
+    let labels = workbench.read_with(cx, |workbench, _| {
+        workbench.quick_inputs.current().unwrap().items().iter().filter_map(|entry| match entry {
+            crate::quick_input::Entry::Item(item) => Some(item.label.clone()),
+            _ => None,
+        }).collect::<Vec<_>>()
+    });
+    assert!(labels.iter().any(|label| label == "Configure default editor for '*.md'..."), "{labels:?}");
+    workbench.update(cx, |workbench, _| workbench.set_default_editor(&resource, VIEW_TYPE, false));
+    let associations = workbench.read_with(cx, |workbench, _| workbench.setting("workbench.editorAssociations"));
+    assert_eq!(associations, json!({ "*": "default", "*.md": VIEW_TYPE }));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Not upstream: configuring the all-files default writes the layer the setting is written to and does not copy
+/// another layer's associations into it.
+#[gpui::test]
+fn configuring_the_all_files_default_keeps_each_settings_layer(cx: &mut TestAppContext) {
+    let dir = scratch();
+    std::fs::write(dir.join("user/User/settings.json"), r#"{ "workbench.editorAssociations": { "*.md": "test.markdownEditor" } }"#).unwrap();
+    std::fs::create_dir_all(dir.join("folder/.vscode")).unwrap();
+    std::fs::write(dir.join("folder/.vscode/settings.json"), r#"{ "workbench.editorAssociations": { "*.bin": "test.edit" } }"#).unwrap();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    workbench.update(cx, |workbench, _| workbench.set_default_editor_for_all_files(VIEW_TYPE));
+    let read = |path: PathBuf| serde_json::from_str::<Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(read(dir.join("folder/.vscode/settings.json"))["workbench.editorAssociations"], json!({ "*.bin": "test.edit", "*": VIEW_TYPE }));
+    assert_eq!(read(dir.join("user/User/settings.json"))["workbench.editorAssociations"], json!({ "*.md": "test.markdownEditor" }), "the user layer is not copied into the workspace");
     let _ = std::fs::remove_dir_all(dir);
 }
 

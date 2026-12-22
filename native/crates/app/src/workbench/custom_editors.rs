@@ -758,6 +758,11 @@ impl Workbench {
     fn show_open_with_picker_scoped(&mut self, resource: Value, current: String, configure_default: bool, configure_all: bool, reopen: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Ok((scheme, path)) = uri_parts(&resource) else { return };
         let (default_id, pattern) = self.default_editor(scheme, &path, true, false);
+        // Not upstream: the per-extension entry configures this extension, never the all-files rule that may win it.
+        let pattern = match pattern == ALL_FILES_PATTERN {
+            true => format!("*{}", path.extension().map(|extension| format!(".{}", extension.to_string_lossy())).unwrap_or_default()),
+            false => pattern,
+        };
         // The all-files configure picker marks the editor the `*` association names, the text editor when there is none.
         let default_id = match configure_all {
             true => self.editor_associations().into_iter().find(|(pattern, _)| pattern == ALL_FILES_PATTERN).map_or_else(|| TEXT_EDITOR_ID.to_owned(), |(_, view_type)| view_type),
@@ -850,11 +855,13 @@ impl Workbench {
         let Ok((scheme, path)) = uri_parts(resource) else { return };
         let setting = if diff { DIFF_ASSOCIATIONS_SETTING } else { ASSOCIATIONS_SETTING };
         let (default_id, pattern) = self.default_editor(scheme, &path, true, diff);
-        let (natural_id, _) = self.default_editor(scheme, &path, false, diff);
-        let mut associations = match self.setting(setting) {
-            Value::Object(associations) => associations,
-            _ => serde_json::Map::new(),
+        // Not upstream: configuring one extension writes its glob, even when the all-files rule is the one winning.
+        let pattern = match pattern == ALL_FILES_PATTERN {
+            true => format!("*{}", path.extension().map(|extension| format!(".{}", extension.to_string_lossy())).unwrap_or_default()),
+            false => pattern,
         };
+        let (natural_id, _) = self.default_editor(scheme, &path, false, diff);
+        let mut associations = self.associations_to_write(setting);
         if editor_id == natural_id {
             if associations.remove(&pattern).is_some() {
                 return self.update_setting(setting, Value::Object(associations));
@@ -871,12 +878,23 @@ impl Workbench {
     /// one (a longer glob) still overrides it. The text editor is written too, not removed: without `*` a file
     /// with a natural custom default, a `.md` say, would keep that editor instead of opening as text.
     pub(super) fn set_default_editor_for_all_files(&mut self, editor_id: &str) {
-        let mut associations = match self.setting(ASSOCIATIONS_SETTING) {
-            Value::Object(associations) => associations,
-            _ => serde_json::Map::new(),
-        };
+        let mut associations = self.associations_to_write(ASSOCIATIONS_SETTING);
         associations.insert(ALL_FILES_PATTERN.to_owned(), json!(editor_id));
         self.update_setting(ASSOCIATIONS_SETTING, Value::Object(associations));
+    }
+
+    /// The associations of the layer `update_setting` writes to, so writing one glob never copies another layer's
+    /// globs into it; the other layers keep supplying theirs when the associations are read back merged.
+    fn associations_to_write(&self, setting: &str) -> serde_json::Map<String, Value> {
+        let inspected = self.settings.lock().unwrap().configuration.inspect(setting, &config::configuration::Overrides::default());
+        for layer in [inspected.workspace_folder, inspected.workspace, inspected.user_local, inspected.application] {
+            match layer.value {
+                Some(Value::Object(associations)) => return associations,
+                Some(_) => return serde_json::Map::new(),
+                None => {}
+            }
+        }
+        serde_json::Map::new()
     }
 
     /// `workbench.editorAssociations` as glob and editor id, the longest glob first.
