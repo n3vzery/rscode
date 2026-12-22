@@ -4,7 +4,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use config::registry::Registry;
-use config::service::Settings;
+use config::service::{Settings, UserFiles};
 use exthost::scan::scan_extension;
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
@@ -448,6 +448,33 @@ fn configuring_the_all_files_default_keeps_each_settings_layer(cx: &mut TestAppC
     let read = |path: PathBuf| serde_json::from_str::<Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(read(dir.join("folder/.vscode/settings.json"))["workbench.editorAssociations"], json!({ "*.bin": "test.edit", "*": VIEW_TYPE }));
     assert_eq!(read(dir.join("user/User/settings.json"))["workbench.editorAssociations"], json!({ "*.md": "test.markdownEditor" }), "the user layer is not copied into the workspace");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Not upstream: in a non-default profile with the associations applied to all profiles, the all-files choice
+/// writes the application layer, and the associations read back include that layer below the workspace's.
+#[gpui::test]
+fn configuring_the_all_files_default_in_a_profile_reads_the_application_layer(cx: &mut TestAppContext) {
+    let dir = scratch();
+    std::fs::write(dir.join("user/User/settings.json"), r#"{ "workbench.settings.applyToAllProfiles": ["workbench.editorAssociations"], "workbench.editorAssociations": { "*.md": "test.markdownEditor" } }"#).unwrap();
+    let profile = dir.join("user/User/profiles/temp");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("settings.json"), "{}").unwrap();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let editors = json!({ "editors": [
+        { "id": "test.markdownEditor", "displayName": "test.markdownEditor", "providerDisplayName": "Test", "selector": [{ "filenamePattern": "*.md" }], "priority": { "editor": "option", "diff": "explicit" } },
+        { "id": VIEW_TYPE, "displayName": VIEW_TYPE, "providerDisplayName": "Test", "selector": [{ "filenamePattern": "*.bin" }], "priority": { "editor": "option", "diff": "explicit" } },
+    ] });
+    workbench.update(cx, |workbench, _| {
+        let files = UserFiles { settings: profile.join("settings.json"), tasks: profile.join("tasks.json"), mcp: profile.join("mcp.json"), default_settings: Some(dir.join("user/User/settings.json")) };
+        workbench.settings.lock().unwrap().set_profile(files);
+        workbench.profile_storage.lock().unwrap().set("memento/customEditors", editors.to_string());
+        workbench.restore_custom_editors_memento();
+        workbench.set_default_editor_for_all_files(VIEW_TYPE);
+    });
+    let editor_for = |cx: &mut VisualTestContext, name: &str| workbench.read_with(cx, |workbench, _| workbench.custom_editor_for("file", &dir.join("folder").join(name)));
+    assert_eq!(editor_for(cx, "a.bin").as_deref(), Some(VIEW_TYPE), "the all-files association written to the application layer applies");
+    assert_eq!(editor_for(cx, "readme.md").as_deref(), Some("test.markdownEditor"), "the per-extension exception in the same layer still overrides it");
     let _ = std::fs::remove_dir_all(dir);
 }
 

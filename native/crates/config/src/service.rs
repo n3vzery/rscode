@@ -417,8 +417,13 @@ impl Settings {
     }
 
     fn reload_after_write(&mut self, editable: Editable) -> Change {
+        // Only the layers reloaded below are stamped as read: an external edit of another layer that landed
+        // before this write stays pending for `reload_changed_files` instead of being stamped away unread.
+        let user_files: Vec<PathBuf> = self.stamps.iter().map(|(path, _)| path.clone()).filter(|path| self.is_user_file(path)).collect();
         for (path, last) in &mut self.stamps {
-            *last = stamp(path);
+            if (editable == Editable::UserLocal) == user_files.contains(path) {
+                *last = stamp(path);
+            }
         }
         if editable == Editable::UserLocal {
             return self.reload_user_layers();
@@ -1223,6 +1228,18 @@ mod tests {
         let application = fixture.settings.get_value(Some("configurationEditing.service.applicationSetting"), &Overrides::default());
         assert_eq!(application, Some(json!("isSet")), "application settings are not read from a folder");
         assert!(fixture.settings.reload_changed_files().is_none());
+    }
+
+    #[test]
+    fn a_workspace_write_does_not_stamp_away_a_pending_user_edit() {
+        let mut fixture = Fixture::new("pending-user-edit", true);
+        // An external user edit lands, then a workspace write happens before the watcher reloads it.
+        write_file(&fixture.user("settings.json"), r#"{ "configurationEditing.service.testSetting": "edited" }"#);
+        fixture.write("configurationEditing.service.testSettingTwo", Some(json!("workspace")), Target::Workspace).unwrap();
+        let change = fixture.settings.reload_changed_files().expect("the pending user edit is still noticed");
+        assert_eq!(change.keys, ["configurationEditing.service.testSetting"]);
+        assert_eq!(fixture.settings.get_value(Some("configurationEditing.service.testSetting"), &Overrides::default()), Some(json!("edited")));
+        assert!(fixture.settings.reload_changed_files().is_none(), "the workspace write itself is not reloaded again");
     }
 
     /// platform/configuration's configurationService.test.ts cases that read one user settings file.
