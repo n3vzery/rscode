@@ -708,34 +708,41 @@ impl Workbench {
     /// `getAssociationsForResourceByType`: a diff takes `workbench.diffEditorAssociations`, else the editor
     /// associations whose editor is not `explicit` for diffs; the longest glob first.
     fn matching_associations(&self, matches: &impl Fn(&str) -> bool, diff: bool) -> Vec<(String, String)> {
-        // Not upstream: an all-files (`*`) association applies only where its editor can open the resource, one of
-        // its contribution patterns matching, the text editor always. Elsewhere the natural default stands, so a
-        // global Markdown editor is never forced onto a `.rs` file. A specific glob keeps upstream behavior.
-        let matching = |setting| {
-            let associations: Vec<(String, String)> = self.associations(setting).into_iter().filter(|(pattern, _)| matches(pattern)).collect();
-            if !associations.iter().any(|(pattern, view_type)| pattern == ALL_FILES_PATTERN && view_type != TEXT_EDITOR_ID) {
-                return associations;
-            }
-            let contributions = self.editor_contributions();
-            associations
-                .into_iter()
-                .filter(|(pattern, view_type)| {
-                    pattern != ALL_FILES_PATTERN
-                        || view_type == TEXT_EDITOR_ID
-                        || contributions.iter().any(|contribution| &contribution.view_type == view_type && contribution.patterns.iter().any(|pattern| matches(pattern)))
-                })
-                .collect()
-        };
         if !diff {
-            return matching(ASSOCIATIONS_SETTING);
+            return self.matching_associations_for_setting(matches, ASSOCIATIONS_SETTING);
         }
-        let diff_associations = matching(DIFF_ASSOCIATIONS_SETTING);
+        let diff_associations = self.matching_associations_for_setting(matches, DIFF_ASSOCIATIONS_SETTING);
         if !diff_associations.is_empty() {
             return diff_associations;
         }
+        self.normal_associations_for_diff(matches)
+    }
+
+    /// The normal associations a diff falls back to when it has none of its own: those whose editor is not
+    /// `explicit` for diffs.
+    fn normal_associations_for_diff(&self, matches: &impl Fn(&str) -> bool) -> Vec<(String, String)> {
         let contributions = self.editor_contributions();
         let explicit = |view_type: &str| contributions.iter().any(|contribution| contribution.view_type == view_type && contribution.diff_rank == 0);
-        matching(ASSOCIATIONS_SETTING).into_iter().filter(|(_, view_type)| !explicit(view_type)).collect()
+        self.matching_associations_for_setting(matches, ASSOCIATIONS_SETTING).into_iter().filter(|(_, view_type)| !explicit(view_type)).collect()
+    }
+
+    fn matching_associations_for_setting(&self, matches: &impl Fn(&str) -> bool, setting: &str) -> Vec<(String, String)> {
+        // Not upstream: an all-files (`*`) association applies only where its editor can open the resource, one of
+        // its contribution patterns matching, the text editor always. Elsewhere the natural default stands, so a
+        // global Markdown editor is never forced onto a `.rs` file. A specific glob keeps upstream behavior.
+        let associations: Vec<(String, String)> = self.associations(setting).into_iter().filter(|(pattern, _)| matches(pattern)).collect();
+        if !associations.iter().any(|(pattern, view_type)| pattern == ALL_FILES_PATTERN && view_type != TEXT_EDITOR_ID) {
+            return associations;
+        }
+        let contributions = self.editor_contributions();
+        associations
+            .into_iter()
+            .filter(|(pattern, view_type)| {
+                pattern != ALL_FILES_PATTERN
+                    || view_type == TEXT_EDITOR_ID
+                    || contributions.iter().any(|contribution| &contribution.view_type == view_type && contribution.patterns.iter().any(|pattern| matches(pattern)))
+            })
+            .collect()
     }
 
     /// openWithEditorPicker.ts `doPick`: the text editor, then the resource's editors by rank, and the entry that
@@ -851,8 +858,9 @@ impl Workbench {
 
     /// editorResolverService.ts `setDefaultEditor`: the association for the default rule's glob, removed when the
     /// editor is the one the resource opens with without it; a diff's goes to `workbench.diffEditorAssociations`.
-    /// Not upstream: with an all-files association set, the glob's entry stays, or the `*` rule would win the next
-    /// open and the picked editor would be lost.
+    /// Not upstream: the glob's entry stays when removing it would hand the next open to another editor, through
+    /// a shorter association (the all-files rule included), the same glob in a lower settings layer, or, for a
+    /// diff, the normal associations it falls back to.
     pub(super) fn set_default_editor(&mut self, resource: &Value, editor_id: &str, diff: bool) {
         let Ok((scheme, path)) = uri_parts(resource) else { return };
         let setting = if diff { DIFF_ASSOCIATIONS_SETTING } else { ASSOCIATIONS_SETTING };
@@ -864,8 +872,17 @@ impl Workbench {
         };
         let (natural_id, _) = self.default_editor(scheme, &path, false, diff);
         let mut associations = self.associations_to_write(setting);
-        let all_files_set = self.associations(setting).iter().any(|(glob, _)| glob == ALL_FILES_PATTERN);
-        if editor_id == natural_id && !all_files_set {
+        let pattern_path = self.pattern_resource(scheme, &path);
+        let next_winner = resource_matcher(scheme, &pattern_path).and_then(|matches| {
+            let rest: Vec<(String, String)> = self.matching_associations(&matches, diff).into_iter().filter(|(glob, _)| glob != &pattern).collect();
+            match diff && rest.is_empty() {
+                true => self.normal_associations_for_diff(&matches).into_iter().next(),
+                false => rest.into_iter().next(),
+            }
+            .map(|(_, view_type)| view_type)
+        });
+        let fallback_wins = next_winner.is_some_and(|view_type| view_type != editor_id) || self.lower_layer_defines_association(setting, &pattern, editor_id);
+        if editor_id == natural_id && !fallback_wins {
             if associations.remove(&pattern).is_some() {
                 return self.update_setting(setting, Value::Object(associations));
             }
@@ -898,6 +915,24 @@ impl Workbench {
             }
         }
         serde_json::Map::new()
+    }
+
+    /// Whether a settings layer below the one `update_setting` writes to defines `pattern` for another editor,
+    /// so removing the written layer's entry would let that layer's entry resurface in the merged associations.
+    fn lower_layer_defines_association(&self, setting: &str, pattern: &str, editor_id: &str) -> bool {
+        let inspected = self.settings.lock().unwrap().configuration.inspect(setting, &config::configuration::Overrides::default());
+        let defines_other = |value: &Option<Value>| match value {
+            Some(Value::Object(associations)) => associations.get(pattern).and_then(Value::as_str).is_some_and(|view_type| view_type != editor_id),
+            _ => false,
+        };
+        let mut written = false;
+        for layer in [inspected.workspace_folder, inspected.workspace, inspected.user_local, inspected.application] {
+            if written && defines_other(&layer.value) {
+                return true;
+            }
+            written |= layer.value.is_some();
+        }
+        defines_other(&inspected.default_value)
     }
 
     /// `workbench.editorAssociations` as glob and editor id, the longest glob first.

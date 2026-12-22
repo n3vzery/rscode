@@ -363,6 +363,55 @@ fn picking_the_natural_editor_keeps_its_glob_over_the_all_files_default(cx: &mut
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Not upstream: picking the natural diff editor keeps its diff association while the normal all-files rule
+/// names the text editor, or the next diff would fall back to that rule instead of the picked editor.
+#[gpui::test]
+fn picking_the_natural_diff_editor_keeps_its_glob_over_the_all_files_default(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let editors = json!({ "editors": [
+        { "id": "test.markdownEditor", "displayName": "test.markdownEditor", "providerDisplayName": "Test", "selector": [{ "filenamePattern": "*.md" }], "priority": { "editor": "option", "diff": "default" } },
+    ] });
+    let resource = json!({ "scheme": "file", "path": dir.join("folder/readme.md").to_string_lossy() });
+    workbench.update(cx, |workbench, _| {
+        workbench.profile_storage.lock().unwrap().set("memento/customEditors", editors.to_string());
+        workbench.restore_custom_editors_memento();
+        workbench.update_setting("workbench.editorAssociations", json!({ "*": "default" }));
+        workbench.update_setting("workbench.diffEditorAssociations", json!({ "*.md": "test.markdownEditor" }));
+        workbench.set_default_editor(&resource, "test.markdownEditor", true);
+    });
+    let associations = workbench.read_with(cx, |workbench, _| workbench.setting("workbench.diffEditorAssociations"));
+    assert_eq!(associations, json!({ "*.md": "test.markdownEditor" }), "the explicit diff glob is kept, not removed");
+    let editor = workbench.read_with(cx, |workbench, _| workbench.default_editor("file", &dir.join("folder/readme.md"), true, true).0);
+    assert_eq!(editor, "test.markdownEditor", "the picked editor still wins the next diff");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Not upstream: picking the natural editor keeps its glob in the written layer while a lower layer defines
+/// the same glob for another editor, or removing it would let the lower layer's entry resurface.
+#[gpui::test]
+fn picking_the_natural_editor_keeps_its_glob_over_a_lower_layer(cx: &mut TestAppContext) {
+    let dir = scratch();
+    std::fs::write(dir.join("user/User/settings.json"), r#"{ "workbench.editorAssociations": { "*.md": "test.other" } }"#).unwrap();
+    std::fs::create_dir_all(dir.join("folder/.vscode")).unwrap();
+    std::fs::write(dir.join("folder/.vscode/settings.json"), r#"{ "workbench.editorAssociations": { "*.md": "test.markdownEditor" } }"#).unwrap();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let editors = json!({ "editors": [
+        { "id": "test.markdownEditor", "displayName": "test.markdownEditor", "providerDisplayName": "Test", "selector": [{ "filenamePattern": "*.md" }], "priority": { "editor": "default", "diff": "explicit" } },
+    ] });
+    let resource = json!({ "scheme": "file", "path": dir.join("folder/readme.md").to_string_lossy() });
+    workbench.update(cx, |workbench, _| {
+        workbench.profile_storage.lock().unwrap().set("memento/customEditors", editors.to_string());
+        workbench.restore_custom_editors_memento();
+        workbench.set_default_editor(&resource, "test.markdownEditor", false);
+    });
+    let workspace = serde_json::from_str::<Value>(&std::fs::read_to_string(dir.join("folder/.vscode/settings.json")).unwrap()).unwrap();
+    assert_eq!(workspace["workbench.editorAssociations"], json!({ "*.md": "test.markdownEditor" }), "the workspace glob is kept, not removed");
+    let editor = workbench.read_with(cx, |workbench, _| workbench.custom_editor_for("file", &dir.join("folder/readme.md")));
+    assert_eq!(editor.as_deref(), Some("test.markdownEditor"), "the picked editor still wins the next open");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Not upstream: configuring the all-files default writes the layer the setting is written to and does not copy
 /// another layer's associations into it.
 #[gpui::test]
