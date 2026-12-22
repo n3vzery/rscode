@@ -860,7 +860,8 @@ impl Workbench {
     /// editor is the one the resource opens with without it; a diff's goes to `workbench.diffEditorAssociations`.
     /// Not upstream: the glob's entry stays when removing it would hand the next open to another editor, through
     /// a shorter association (the all-files rule included), the same glob in a lower settings layer, or, for a
-    /// diff, the normal associations it falls back to.
+    /// diff, the normal associations it falls back to. An all-files rule for another editor keeps the entry even
+    /// when that editor cannot open this resource: it may open another resource the glob covers.
     pub(super) fn set_default_editor(&mut self, resource: &Value, editor_id: &str, diff: bool) {
         let Ok((scheme, path)) = uri_parts(resource) else { return };
         let setting = if diff { DIFF_ASSOCIATIONS_SETTING } else { ASSOCIATIONS_SETTING };
@@ -881,7 +882,11 @@ impl Workbench {
             }
             .map(|(_, view_type)| view_type)
         });
-        let fallback_wins = next_winner.is_some_and(|view_type| view_type != editor_id) || self.lower_layer_defines_association(setting, &pattern, editor_id);
+        let all_files_other = |setting: &str| pattern != ALL_FILES_PATTERN && self.associations(setting).iter().any(|(glob, view_type)| glob == ALL_FILES_PATTERN && view_type != editor_id);
+        let fallback_wins = next_winner.is_some_and(|view_type| view_type != editor_id)
+            || all_files_other(setting)
+            || (diff && all_files_other(ASSOCIATIONS_SETTING))
+            || self.lower_layer_defines_association(setting, &pattern, editor_id);
         if editor_id == natural_id && !fallback_wins {
             if associations.remove(&pattern).is_some() {
                 return self.update_setting(setting, Value::Object(associations));

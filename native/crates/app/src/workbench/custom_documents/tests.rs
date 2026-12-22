@@ -363,6 +363,29 @@ fn picking_the_natural_editor_keeps_its_glob_over_the_all_files_default(cx: &mut
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Not upstream: configuring the text editor for one `.md` file keeps the `*.md` association while the all-files
+/// editor can open another `.md` file, even when it cannot open the configured one.
+#[gpui::test]
+fn configuring_one_file_keeps_its_extension_glob_over_an_all_files_editor_for_other_files(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let editors = json!({ "editors": [
+        { "id": "test.readmeEditor", "displayName": "test.readmeEditor", "providerDisplayName": "Test", "selector": [{ "filenamePattern": "README.md" }], "priority": { "editor": "option", "diff": "option" } },
+    ] });
+    let resource = json!({ "scheme": "file", "path": dir.join("folder/notes.md").to_string_lossy() });
+    workbench.update(cx, |workbench, _| {
+        workbench.profile_storage.lock().unwrap().set("memento/customEditors", editors.to_string());
+        workbench.restore_custom_editors_memento();
+        workbench.update_setting("workbench.editorAssociations", json!({ "*.md": "default", "*": "test.readmeEditor" }));
+        workbench.set_default_editor(&resource, "default", false);
+    });
+    let associations = workbench.read_with(cx, |workbench, _| workbench.setting("workbench.editorAssociations"));
+    assert_eq!(associations, json!({ "*.md": "default", "*": "test.readmeEditor" }), "the explicit glob is kept, not removed");
+    let editor = workbench.read_with(cx, |workbench, _| workbench.custom_editor_for("file", &dir.join("folder/README.md")));
+    assert_eq!(editor, None, "README.md still opens in the text editor picked for Markdown files");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Not upstream: picking the natural diff editor keeps its diff association while the normal all-files rule
 /// names the text editor, or the next diff would fall back to that rule instead of the picked editor.
 #[gpui::test]
