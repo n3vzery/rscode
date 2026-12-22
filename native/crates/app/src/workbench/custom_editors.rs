@@ -851,6 +851,8 @@ impl Workbench {
 
     /// editorResolverService.ts `setDefaultEditor`: the association for the default rule's glob, removed when the
     /// editor is the one the resource opens with without it; a diff's goes to `workbench.diffEditorAssociations`.
+    /// Not upstream: with an all-files association set, the glob's entry stays, or the `*` rule would win the next
+    /// open and the picked editor would be lost.
     pub(super) fn set_default_editor(&mut self, resource: &Value, editor_id: &str, diff: bool) {
         let Ok((scheme, path)) = uri_parts(resource) else { return };
         let setting = if diff { DIFF_ASSOCIATIONS_SETTING } else { ASSOCIATIONS_SETTING };
@@ -862,7 +864,8 @@ impl Workbench {
         };
         let (natural_id, _) = self.default_editor(scheme, &path, false, diff);
         let mut associations = self.associations_to_write(setting);
-        if editor_id == natural_id {
+        let all_files_set = self.associations(setting).iter().any(|(glob, _)| glob == ALL_FILES_PATTERN);
+        if editor_id == natural_id && !all_files_set {
             if associations.remove(&pattern).is_some() {
                 return self.update_setting(setting, Value::Object(associations));
             }
