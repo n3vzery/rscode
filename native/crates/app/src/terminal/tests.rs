@@ -486,6 +486,47 @@ fn clear_keeps_the_cursor_line_as_the_first_line() {
     assert_eq!(instance.term.cursor().point, Point::new(Line(0), Column(4)));
 }
 
+/// commandDetectionCapability.ts `_clearCommandsInViewport`: CSI `2J` drops the finished commands in the
+/// viewport and keeps the scrollback's, CSI `3J` drops the scrollback's, and an erase on the alternate
+/// screen touches neither. A sequence split across chunks still counts.
+#[test]
+fn erasing_the_display_drops_the_commands_it_covers() {
+    let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+    let colors = dark_colors();
+    let (mut instance, _receiver) = TerminalInstance::new(1, launch, 20, 3, Config { scrolling_history: 100, ..Config::default() });
+    instance.process(b"1\r\n2\r\n3\r\n4\r\n5", &colors);
+    let history = instance.term.history_size() as i64;
+    assert!(history > 0);
+    let command = |prompt_line| FinishedCommand { prompt_line: Some(prompt_line), exit_code: Some(0), ..Default::default() };
+    instance.commands = vec![command(0), command(history + 1)];
+    instance.current = command(history + 2);
+    instance.process(b"\x1b[H\x1b[2J", &colors);
+    assert_eq!(instance.commands.iter().map(|command| command.prompt_line).collect::<Vec<_>>(), [Some(0)], "the viewport command goes, the scrollback one stays");
+    assert_eq!(instance.current.prompt_line, None);
+    instance.process(b"\x1b[3J", &colors);
+    assert!(instance.commands.is_empty(), "the scrollback command goes with the scrollback");
+    instance.commands = vec![command(0)];
+    instance.process(b"\x1b[?1049h\x1b[2J\x1b[?1049l", &colors);
+    assert_eq!(instance.commands.len(), 1, "an alternate-screen erase keeps the commands");
+    instance.process(b"\x1b[2", &colors);
+    instance.process(b"J", &colors);
+    assert!(instance.commands.is_empty(), "a split sequence still erases");
+}
+
+/// The `clear` command itself: its prompt is erased by its own output, so the finished command it records
+/// has no line to decorate, and the commands before it in the viewport are gone.
+#[test]
+fn a_clear_command_leaves_no_command_decorations() {
+    let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+    let colors = dark_colors();
+    let (mut instance, _receiver) = TerminalInstance::new(1, launch, 20, 6, Config::default());
+    instance.commands = vec![FinishedCommand { command: "ls".into(), prompt_line: Some(0), exit_code: Some(0), ..Default::default() }];
+    instance.process(b"\x1b]633;A\x07$ \x1b]633;B\x07clear\r\n\x1b]633;C\x07\x1b[H\x1b[2J\x1b[3J\x1b]633;D;0\x07", &colors);
+    assert_eq!(instance.commands.len(), 1, "only the clear command itself is recorded: {:?}", instance.commands);
+    assert_eq!(instance.commands[0].prompt_line, None);
+    assert!(instance.decorated_commands().is_empty(), "{:?}", instance.decorated_commands());
+}
+
 /// terminalInstance.ts `_onProcessExit`: after the launch, an exit alert shows with `showExitAlert` unless the last
 /// input was Ctrl+D (xtermTerminal.ts `lastInputEvent`).
 #[test]

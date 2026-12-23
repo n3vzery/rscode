@@ -135,6 +135,8 @@ pub struct TerminalInstance {
     pub cwds: Vec<String>,
     /// The marks and output of the command being entered or run.
     current: FinishedCommand,
+    /// The CSI J scanner's state, kept across chunks the PTY split inside a sequence.
+    erase_scan: EraseScan,
     /// markNavigationAddon.ts `_currentMarker` and its temporary decoration.
     current_mark: marks::CurrentMark,
     pub navigation_highlight: Option<marks::NavigationHighlight>,
@@ -194,6 +196,132 @@ pub struct FinishedCommand {
     pub duration: u64,
     /// The command line came with the session's nonce (`isTrusted`).
     pub is_trusted: bool,
+}
+
+impl FinishedCommand {
+    /// The line its decoration sits on: the prompt, else the command start.
+    fn marker_line(&self) -> Option<i64> {
+        self.prompt_line.or(self.command_line)
+    }
+
+    fn lines_mut(&mut self) -> [&mut Option<i64>; 4] {
+        [&mut self.prompt_line, &mut self.command_line, &mut self.executed_line, &mut self.end_line]
+    }
+}
+
+/// An erase the parser is about to apply: CSI `2J` (the display) or `3J` (the scrollback).
+#[derive(Clone, Copy, PartialEq)]
+enum Erase {
+    Display,
+    Scrollback,
+}
+
+/// Watches the output stream for CSI `2J`/`3J`, as commandDetectionCapability.ts registers a CSI `J` handler:
+/// string sequences (OSC, DCS, APC) are skipped whole, and a sequence the PTY split across chunks still counts.
+#[derive(Default)]
+struct EraseScan {
+    state: ScanState,
+    /// Where the escape being read started in the current chunk; 0 when it started in an earlier one.
+    start: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ScanState {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Csi { first_param: Option<u32>, in_first_param: bool, private: bool, intermediate: bool },
+    /// Inside an OSC (ended by BEL or ST) or another string sequence (ended by ST).
+    String { osc: bool },
+    StringEscape { osc: bool },
+}
+
+impl EraseScan {
+    /// The erasures in `text`, each as the byte range of its sequence and which erase it is.
+    fn scan(&mut self, text: &str) -> Vec<(usize, usize, Erase)> {
+        let mut erasures = Vec::new();
+        for (index, byte) in text.bytes().enumerate() {
+            self.state = match self.state {
+                ScanState::Ground => match byte {
+                    0x1B => {
+                        self.start = index;
+                        ScanState::Escape
+                    }
+                    _ => ScanState::Ground,
+                },
+                ScanState::Escape => Self::after_escape(byte),
+                ScanState::EscapeIntermediate => match byte {
+                    0x20..=0x2F => ScanState::EscapeIntermediate,
+                    0x1B => {
+                        self.start = index;
+                        ScanState::Escape
+                    }
+                    _ => ScanState::Ground,
+                },
+                ScanState::Csi { mut first_param, mut in_first_param, mut private, mut intermediate } => match byte {
+                    0x30..=0x39 => {
+                        if in_first_param {
+                            first_param = Some(first_param.unwrap_or(0).saturating_mul(10).saturating_add(u32::from(byte - b'0')));
+                        }
+                        ScanState::Csi { first_param, in_first_param, private, intermediate }
+                    }
+                    b';' | b':' => {
+                        in_first_param = false;
+                        ScanState::Csi { first_param, in_first_param, private, intermediate }
+                    }
+                    0x3C..=0x3F => {
+                        private = true;
+                        ScanState::Csi { first_param, in_first_param, private, intermediate }
+                    }
+                    0x20..=0x2F => {
+                        intermediate = true;
+                        ScanState::Csi { first_param, in_first_param, private, intermediate }
+                    }
+                    0x40..=0x7E => {
+                        if byte == b'J' && !private && !intermediate {
+                            match first_param {
+                                Some(2) => erasures.push((self.start, index + 1, Erase::Display)),
+                                Some(3) => erasures.push((self.start, index + 1, Erase::Scrollback)),
+                                _ => {}
+                            }
+                        }
+                        ScanState::Ground
+                    }
+                    0x1B => {
+                        self.start = index;
+                        ScanState::Escape
+                    }
+                    _ => ScanState::Csi { first_param, in_first_param, private, intermediate },
+                },
+                ScanState::String { osc } => match byte {
+                    0x07 if osc => ScanState::Ground,
+                    0x1B => ScanState::StringEscape { osc },
+                    _ => ScanState::String { osc },
+                },
+                // ST ends the string; any other escape aborts it and starts that escape.
+                ScanState::StringEscape { .. } => match byte {
+                    b'\\' => ScanState::Ground,
+                    _ => {
+                        self.start = index.saturating_sub(1);
+                        Self::after_escape(byte)
+                    }
+                },
+            };
+        }
+        erasures
+    }
+
+    fn after_escape(byte: u8) -> ScanState {
+        match byte {
+            b'[' => ScanState::Csi { first_param: None, in_first_param: true, private: false, intermediate: false },
+            b']' => ScanState::String { osc: true },
+            b'P' | b'X' | b'^' | b'_' => ScanState::String { osc: false },
+            0x20..=0x2F => ScanState::EscapeIntermediate,
+            0x1B => ScanState::Escape,
+            _ => ScanState::Ground,
+        }
+    }
 }
 
 /// What one chunk of process output did: its text (`onData`) and the shell integration events in stream order.
@@ -256,6 +384,7 @@ impl TerminalInstance {
             commands: Vec::new(),
             cwds: Vec::new(),
             current: FinishedCommand::default(),
+            erase_scan: EraseScan::default(),
             current_mark: marks::CurrentMark::Bottom,
             navigation_highlight: None,
             statuses: Vec::new(),
@@ -497,7 +626,20 @@ impl TerminalInstance {
         };
         self.term.set_default_colors(DefaultColors { palette: colors.palette.map(rgb), foreground: rgb(colors.foreground), background: rgb(colors.background), cursor: rgb(colors.cursor) });
         self.term.set_cell_size(self.cell_size.0 as u32, self.cell_size.1 as u32);
-        self.term.advance(text.as_bytes());
+        // An erase drops the commands it covers where it occurs in the stream, as the CSI `J` handler in
+        // commandDetectionCapability.ts does, so the text is parsed up to each erase first.
+        let mut fed = 0;
+        for (start, end, erase) in self.erase_scan.scan(text) {
+            self.term.advance(text[fed..start].as_bytes());
+            let history = self.term.history_size() as i64;
+            let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
+            self.term.advance(text[start..end].as_bytes());
+            fed = end;
+            if !alternate {
+                self.erase_commands(erase, history);
+            }
+        }
+        self.term.advance(text[fed..].as_bytes());
         let effects = self.term.take_effects();
         if !effects.pty_write.is_empty() {
             self.write_to_pty(effects.pty_write, Input::Reply);
@@ -507,6 +649,31 @@ impl TerminalInstance {
         }
         self.bell |= effects.bell;
         effects.render_hold_released
+    }
+
+    /// commandDetectionCapability.ts `_clearCommandsInViewport` for CSI `2J`: the finished commands whose prompt
+    /// is in the viewport go, the scrollback's stay. CSI `3J` drops the scrollback's and the rest shift up by
+    /// the history it removed, since their lines are absolute. The running command's erased lines are forgotten
+    /// either way, so a `clear` command does not decorate the blank screen it leaves.
+    fn erase_commands(&mut self, erase: Erase, history: i64) {
+        match erase {
+            Erase::Display => {
+                self.commands.retain(|command| command.marker_line().is_none_or(|line| line < history));
+                for line in self.current.lines_mut() {
+                    if line.is_some_and(|line| line >= history) {
+                        *line = None;
+                    }
+                }
+            }
+            Erase::Scrollback => {
+                self.commands.retain(|command| command.marker_line().is_none_or(|line| line >= history));
+                for command in self.commands.iter_mut().chain([&mut self.current]) {
+                    for line in command.lines_mut() {
+                        *line = (*line).filter(|line| *line >= history).map(|line| line - history);
+                    }
+                }
+            }
+        }
     }
 
     /// ClipboardAddon's `_setOrReportClipboard`: `?` queries the clipboard, anything else is base64 text for it.
@@ -751,6 +918,13 @@ impl TerminalInstance {
     pub fn clear(&mut self) {
         self.term.release_render_hold();
         let cursor = self.term.cursor().point;
+        // xtermTerminal.ts `clear` also clears the command detection capability's commands; the running
+        // command's prompt survives only on the cursor's line, which becomes the buffer's first.
+        self.commands.clear();
+        let kept = self.term.history_size() as i64 + cursor.line.0 as i64;
+        for line in self.current.lines_mut() {
+            *line = (*line == Some(kept)).then_some(0);
+        }
         self.scroll(Scroll::Bottom);
         // SU (no scrollback in a full scroll region), ED 3 and CUP, as xterm.js `clear` moves the lines.
         let lines = cursor.line.0;
