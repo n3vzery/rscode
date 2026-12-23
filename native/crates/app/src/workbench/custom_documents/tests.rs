@@ -366,7 +366,14 @@ fn configuring_the_all_files_default_surfaces_a_failed_write(cx: &mut TestAppCon
     // A directory where the user settings file belongs: reading it for the write fails.
     std::fs::create_dir(dir.join("user/User/settings.json")).unwrap();
     let (workbench, _receiver, cx) = open(cx, &dir);
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _observer = {
+        let notified = notified.clone();
+        cx.update(|_, cx| cx.observe(&workbench, move |_, _| notified.set(notified.get() + 1)))
+    };
     workbench.update(cx, |workbench, cx| workbench.set_default_editor_for_all_files(VIEW_TYPE, None, cx));
+    cx.run_until_parked();
+    assert!(notified.get() > 0, "the failed write requests a redraw, or the notification stays undrawn");
     let errors = workbench.read_with(cx, |workbench, _| {
         workbench.notifications.model.items.iter().filter(|item| item.severity == crate::notifications::Severity::Error).map(|item| item.message.raw.clone()).collect::<Vec<_>>()
     });

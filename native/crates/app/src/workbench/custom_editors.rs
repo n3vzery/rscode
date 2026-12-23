@@ -30,6 +30,15 @@ const ALL_FILES_PATTERN: &str = "*";
 const ASSOCIATIONS_SETTING: &str = "workbench.editorAssociations";
 const DIFF_ASSOCIATIONS_SETTING: &str = "workbench.diffEditorAssociations";
 
+/// Not upstream: configuring one extension writes its glob, even when the all-files rule is the one winning;
+/// the label naming that write and the write itself take the pattern from here, so they cannot disagree.
+pub(super) fn configure_pattern(pattern: &str, path: &Path) -> String {
+    match pattern == ALL_FILES_PATTERN {
+        true => format!("*{}", path.extension().map(|extension| format!(".{}", extension.to_string_lossy())).unwrap_or_default()),
+        false => pattern.to_owned(),
+    }
+}
+
 /// editorResolverService.ts `priorityToRank`; the text editor ranks 2.
 /// `hasExclusiveMatch`.
 pub(super) const RANK_EXCLUSIVE: u8 = 5;
@@ -766,10 +775,7 @@ impl Workbench {
         let Ok((scheme, path)) = uri_parts(&resource) else { return };
         let (default_id, pattern) = self.default_editor(scheme, &path, true, false);
         // Not upstream: the per-extension entry configures this extension, never the all-files rule that may win it.
-        let pattern = match pattern == ALL_FILES_PATTERN {
-            true => format!("*{}", path.extension().map(|extension| format!(".{}", extension.to_string_lossy())).unwrap_or_default()),
-            false => pattern,
-        };
+        let pattern = configure_pattern(&pattern, &path);
         // The all-files configure picker marks the editor the `*` association names, the text editor when there is none.
         let default_id = match configure_all {
             true => self.editor_associations().into_iter().find(|(pattern, _)| pattern == ALL_FILES_PATTERN).map_or_else(|| TEXT_EDITOR_ID.to_owned(), |(_, view_type)| view_type),
@@ -872,11 +878,7 @@ impl Workbench {
         let Ok((scheme, path)) = uri_parts(resource) else { return };
         let setting = if diff { DIFF_ASSOCIATIONS_SETTING } else { ASSOCIATIONS_SETTING };
         let (default_id, pattern) = self.default_editor(scheme, &path, true, diff);
-        // Not upstream: configuring one extension writes its glob, even when the all-files rule is the one winning.
-        let pattern = match pattern == ALL_FILES_PATTERN {
-            true => format!("*{}", path.extension().map(|extension| format!(".{}", extension.to_string_lossy())).unwrap_or_default()),
-            false => pattern,
-        };
+        let pattern = configure_pattern(&pattern, &path);
         let (natural_id, _) = self.default_editor(scheme, &path, false, diff);
         let mut associations = self.associations_to_write(setting);
         let pattern_path = self.pattern_resource(scheme, &path);
@@ -895,14 +897,14 @@ impl Workbench {
             || self.lower_layer_defines_association(setting, &pattern, editor_id);
         if editor_id == natural_id && !fallback_wins {
             if associations.remove(&pattern).is_some() {
-                return self.write_editor_associations(setting, associations);
+                return self.write_editor_associations(setting, associations, window, cx);
             }
             if default_id == editor_id {
                 return;
             }
         }
         associations.insert(pattern, json!(editor_id));
-        self.write_editor_associations(setting, associations);
+        self.write_editor_associations(setting, associations, window, cx);
     }
 
     /// Not upstream: the all-files default is the `*` association, the other associations kept, so a per-extension
@@ -915,14 +917,25 @@ impl Workbench {
         }
         let mut associations = self.associations_to_write(ASSOCIATIONS_SETTING);
         associations.insert(ALL_FILES_PATTERN.to_owned(), json!(editor_id));
-        self.write_editor_associations(ASSOCIATIONS_SETTING, associations);
+        self.write_editor_associations(ASSOCIATIONS_SETTING, associations, window, cx);
     }
 
     /// The associations written, a failure shown to the user instead of only logged: the pick they just made
-    /// silently not applying is worse than the notification.
-    fn write_editor_associations(&mut self, setting: &str, associations: serde_json::Map<String, Value>) {
+    /// silently not applying is worse than the notification. The redraw is requested here: reopening the same
+    /// editor returns early and would leave the notification undrawn. A workspace-target write also applies a
+    /// folder list another writer saved into the workspace file before the write, which the settings reload
+    /// after the write has already taken into the settings: the Explorer and the extension host follow it,
+    /// restarting the host when the first folder changed, as the watcher's reload does.
+    fn write_editor_associations(&mut self, setting: &str, associations: serde_json::Map<String, Value>, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let before = self.model_creation_options();
         if let Err(error) = self.try_update_setting(setting, Value::Object(associations)) {
             self.notify_error(error);
+            cx.notify();
+            return;
+        }
+        let folders_changed = self.settings.lock().unwrap().workspace.as_ref().map(|workspace| &workspace.folders) != self.workspace().map(|workspace| &workspace.folders);
+        if folders_changed {
+            self.workspace_folders_changed(&config::model::Change::default(), before, window, cx);
         }
     }
 
