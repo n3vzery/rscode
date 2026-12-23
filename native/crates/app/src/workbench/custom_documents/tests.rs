@@ -348,22 +348,22 @@ fn configuring_the_all_files_default_keeps_the_extension_host_restart_on_a_folde
     cx.run_until_parked();
     cx.executor().allow_parking();
     let starts = workbench.read_with(cx, |workbench, _| workbench.extension_host_starts);
-    // A model whose language the new folder's files.associations will name, once that change reaches its listener.
-    std::fs::create_dir_all(dir.join("bb/.vscode")).unwrap();
-    std::fs::write(dir.join("bb/.vscode/settings.json"), r#"{ "files.associations": { "*.foo": "markdown" } }"#).unwrap();
+    // A model whose language the workspace file's files.associations will name, once that change reaches its
+    // listener. Folder settings do not count here: filesConfigurationService.ts reads the associations without
+    // a resource, so only the workspace layer and above apply.
     let note = dir.join("a/note.foo");
     std::fs::write(&note, "note").unwrap();
     workbench.update_in(cx, |workbench, window, cx| workbench.open_file(note.clone(), true, window, cx));
     cx.run_until_parked();
     // The first folder changes on disk before the watcher reloads the workspace file.
-    std::fs::write(&file, r#"{ "folders": [{ "path": "bb" }] }"#).unwrap();
+    std::fs::write(&file, r#"{ "folders": [{ "path": "bb" }], "settings": { "files.associations": { "*.foo": "markdown" } } }"#).unwrap();
     workbench.update_in(cx, |workbench, window, cx| workbench.set_default_editor_for_all_files(VIEW_TYPE, Some(window), cx));
     cx.run_until_parked();
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extension_host_starts), starts + 1, "the first folder changed, so the extension host restarted");
     let associations = workbench.read_with(cx, |workbench, _| workbench.setting("workbench.editorAssociations"));
     assert_eq!(associations, json!({ "*": VIEW_TYPE }), "the all-files default is still written");
     let language = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &note).unwrap().document().language_id.clone());
-    assert_eq!(language, "markdown", "the new folder's files.associations reached its listener, not an empty change");
+    assert_eq!(language, "markdown", "the workspace file's files.associations reached its listener, not an empty change");
     let _ = std::fs::remove_dir_all(dir);
 }
 
