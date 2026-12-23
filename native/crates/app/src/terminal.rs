@@ -296,11 +296,15 @@ impl EraseScan {
                         self.start = index;
                         ScanState::Escape
                     }
+                    // CAN and SUB cancel the sequence in the parser, from any state, so a
+                    // following `J` is printed text, not the erase final.
+                    0x18 | 0x1A => ScanState::Ground,
                     _ => ScanState::Csi { first_param, in_first_param, private, intermediate },
                 },
                 ScanState::String { osc } => match byte {
                     0x07 if osc => ScanState::Ground,
                     0x1B => ScanState::StringEscape { osc },
+                    0x18 | 0x1A => ScanState::Ground,
                     _ => ScanState::String { osc },
                 },
                 // ST ends the string; any other escape aborts it and starts that escape.
@@ -951,19 +955,24 @@ impl TerminalInstance {
         self.erase_scan = EraseScan::default();
         self.term.release_render_hold();
         let cursor = self.term.cursor().point;
-        // xtermTerminal.ts `clear` also clears the command detection capability's commands; their lines are
-        // forgotten but the records stay, as in `erase_commands`, and the running command's prompt survives
-        // only on the cursor's line, which becomes the buffer's first.
-        for command in &mut self.commands {
-            for line in command.lines_mut() {
-                *line = None;
+        // On the alternate screen the sequences below clear that screen only; the normal
+        // screen's rows survive underneath, so its command lines, mark and highlight stay,
+        // as they do for a PTY erase there.
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            // xtermTerminal.ts `clear` also clears the command detection capability's commands; their lines are
+            // forgotten but the records stay, as in `erase_commands`, and the running command's prompt survives
+            // only on the cursor's line, which becomes the buffer's first.
+            for command in &mut self.commands {
+                for line in command.lines_mut() {
+                    *line = None;
+                }
             }
-        }
-        self.current_mark = marks::CurrentMark::Bottom;
-        self.navigation_highlight = None;
-        let kept = self.term.history_size() as i64 + cursor.line.0 as i64;
-        for line in self.current.lines_mut() {
-            *line = (*line == Some(kept)).then_some(0);
+            self.current_mark = marks::CurrentMark::Bottom;
+            self.navigation_highlight = None;
+            let kept = self.term.history_size() as i64 + cursor.line.0 as i64;
+            for line in self.current.lines_mut() {
+                *line = (*line == Some(kept)).then_some(0);
+            }
         }
         self.scroll(Scroll::Bottom);
         // SU (no scrollback in a full scroll region), ED 3 and CUP, as xterm.js `clear` moves the lines.

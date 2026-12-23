@@ -525,6 +525,13 @@ fn erasing_the_display_drops_the_commands_it_covers() {
     instance.commands = vec![command(0)];
     instance.process(b"J", &colors);
     assert_eq!(instance.commands[0].prompt_line, Some(0), "Clear aborts the split sequence at the scanner as at the parser, so its continuation erases nothing");
+    instance.commands = vec![command(0)];
+    instance.process(b"\x1b[2\x18J\x1b[3\x1aJ", &colors);
+    assert_eq!(instance.commands[0].prompt_line, Some(0), "CAN and SUB cancel the CSI in the parser, so the J after them is printed text, not an erase");
+    instance.process(b"\x1b[?1049h", &colors);
+    instance.clear();
+    instance.process(b"\x1b[?1049l", &colors);
+    assert_eq!(instance.commands[0].prompt_line, Some(0), "Clear on the alternate screen keeps the normal screen's command lines");
     instance.process(b"1\r\n2\r\n3\r\n4\r\n5", &colors);
     let history = instance.term.history_size() as i64;
     assert!(history > 0);
