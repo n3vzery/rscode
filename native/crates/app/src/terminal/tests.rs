@@ -525,6 +525,13 @@ fn erasing_the_display_drops_the_commands_it_covers() {
     instance.commands = vec![command(0)];
     instance.process(b"J", &colors);
     assert_eq!(instance.commands[0].prompt_line, Some(0), "Clear aborts the split sequence at the scanner as at the parser, so its continuation erases nothing");
+    instance.process(b"1\r\n2\r\n3\r\n4\r\n5", &colors);
+    let history = instance.term.history_size() as i64;
+    assert!(history > 0);
+    instance.commands = vec![command(history + 1), command(0)];
+    instance.current = FinishedCommand::default();
+    instance.process(b"\x1b[2J", &colors);
+    assert_eq!(instance.commands.iter().map(|command| command.prompt_line).collect::<Vec<_>>(), [None, Some(0)], "a newer command in the scrollback does not hide an older one in the viewport, since the cursor can move up between commands");
 }
 
 /// The `clear` command itself: its prompt is erased by its own output, so the finished command it records

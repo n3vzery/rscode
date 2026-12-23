@@ -664,11 +664,12 @@ impl TerminalInstance {
     fn erase_commands(&mut self, erase: Erase, history: i64) {
         match erase {
             Erase::Display => {
-                // Command lines grow with time, so only the newest commands can reach the viewport:
-                // the walk stops at the first one that ends in the scrollback.
+                // Every command is checked: the cursor can move up between commands, so a newer
+                // command can end in the scrollback while an older one still reaches the viewport.
+                // A command that ends in the scrollback is skipped by its last line alone.
                 for command in std::iter::once(&mut self.current).chain(self.commands.iter_mut().rev()) {
                     if command.last_line().is_some_and(|line| line < history) {
-                        break;
+                        continue;
                     }
                     for line in command.lines_mut() {
                         if line.is_some_and(|line| line >= history) {
