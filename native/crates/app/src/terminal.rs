@@ -199,11 +199,6 @@ pub struct FinishedCommand {
 }
 
 impl FinishedCommand {
-    /// The line its decoration sits on: the prompt, else the command start.
-    fn marker_line(&self) -> Option<i64> {
-        self.prompt_line.or(self.command_line)
-    }
-
     fn lines_mut(&mut self) -> [&mut Option<i64>; 4] {
         [&mut self.prompt_line, &mut self.command_line, &mut self.executed_line, &mut self.end_line]
     }
@@ -240,6 +235,11 @@ enum ScanState {
 impl EraseScan {
     /// The erasures in `text`, each as the byte range of its sequence and which erase it is.
     fn scan(&mut self, text: &str) -> Vec<(usize, usize, Erase)> {
+        // A sequence carried over from the previous chunk started before this one, so its
+        // range here begins at 0; the offset recorded then belongs to that chunk.
+        if !matches!(self.state, ScanState::Ground) {
+            self.start = 0;
+        }
         let mut erasures = Vec::new();
         for (index, byte) in text.bytes().enumerate() {
             self.state = match self.state {
@@ -651,27 +651,42 @@ impl TerminalInstance {
         effects.render_hold_released
     }
 
-    /// commandDetectionCapability.ts `_clearCommandsInViewport` for CSI `2J`: the finished commands whose prompt
-    /// is in the viewport go, the scrollback's stay. CSI `3J` drops the scrollback's and the rest shift up by
-    /// the history it removed, since their lines are absolute. The running command's erased lines are forgotten
-    /// either way, so a `clear` command does not decorate the blank screen it leaves.
+    /// commandDetectionCapability.ts `_clearCommandsInViewport` for CSI `2J`: the lines in the viewport are
+    /// forgotten, the scrollback's stay. CSI `3J` forgets the scrollback's lines and the rest shift up by the
+    /// history it removed, since their lines are absolute. Records themselves stay: Workbench holds their
+    /// positions as identities for open menus and pickers, so removing one would retarget those actions at
+    /// another command. A record with no lines left decorates nothing and offers no mark to navigate to, and a
+    /// command spanning the boundary keeps the lines that survive.
     fn erase_commands(&mut self, erase: Erase, history: i64) {
         match erase {
             Erase::Display => {
-                self.commands.retain(|command| command.marker_line().is_none_or(|line| line < history));
-                for line in self.current.lines_mut() {
-                    if line.is_some_and(|line| line >= history) {
-                        *line = None;
+                for command in self.commands.iter_mut().chain([&mut self.current]) {
+                    for line in command.lines_mut() {
+                        if line.is_some_and(|line| line >= history) {
+                            *line = None;
+                        }
                     }
+                }
+                if matches!(self.current_mark, marks::CurrentMark::Line(line) if line >= history) {
+                    self.current_mark = marks::CurrentMark::Bottom;
+                    self.navigation_highlight = None;
                 }
             }
             Erase::Scrollback => {
-                self.commands.retain(|command| command.marker_line().is_none_or(|line| line >= history));
                 for command in self.commands.iter_mut().chain([&mut self.current]) {
                     for line in command.lines_mut() {
                         *line = (*line).filter(|line| *line >= history).map(|line| line - history);
                     }
                 }
+                self.current_mark = match self.current_mark {
+                    marks::CurrentMark::Line(line) if line >= history => marks::CurrentMark::Line(line - history),
+                    marks::CurrentMark::Line(_) => marks::CurrentMark::Top,
+                    mark => mark,
+                };
+                self.navigation_highlight = self.navigation_highlight.take().and_then(|highlight| {
+                    let rows = highlight.rows;
+                    (rows.end() >= &history).then(|| marks::NavigationHighlight { rows: (*rows.start()).max(history) - history..=*rows.end() - history, ..highlight })
+                });
             }
         }
     }
@@ -918,9 +933,16 @@ impl TerminalInstance {
     pub fn clear(&mut self) {
         self.term.release_render_hold();
         let cursor = self.term.cursor().point;
-        // xtermTerminal.ts `clear` also clears the command detection capability's commands; the running
-        // command's prompt survives only on the cursor's line, which becomes the buffer's first.
-        self.commands.clear();
+        // xtermTerminal.ts `clear` also clears the command detection capability's commands; their lines are
+        // forgotten but the records stay, as in `erase_commands`, and the running command's prompt survives
+        // only on the cursor's line, which becomes the buffer's first.
+        for command in &mut self.commands {
+            for line in command.lines_mut() {
+                *line = None;
+            }
+        }
+        self.current_mark = marks::CurrentMark::Bottom;
+        self.navigation_highlight = None;
         let kept = self.term.history_size() as i64 + cursor.line.0 as i64;
         for line in self.current.lines_mut() {
             *line = (*line == Some(kept)).then_some(0);
