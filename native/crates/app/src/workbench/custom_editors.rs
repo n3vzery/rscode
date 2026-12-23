@@ -837,9 +837,9 @@ impl Workbench {
                     return self.show_open_with_picker_scoped(picker.resource, picker.current, true, true, picker.reopen, window, cx);
                 }
                 if picker.configure_all {
-                    self.set_default_editor_for_all_files(editor_id, cx);
+                    self.set_default_editor_for_all_files(editor_id, Some(window), cx);
                 } else if picker.configure_default {
-                    self.set_default_editor(&picker.resource, editor_id, false, cx);
+                    self.set_default_editor(&picker.resource, editor_id, false, Some(window), cx);
                 }
                 match picker.reopen {
                     true => {
@@ -862,10 +862,13 @@ impl Workbench {
     /// a shorter association (the all-files rule included), the same glob in a lower settings layer, or, for a
     /// diff, the normal associations it falls back to. An all-files rule for another editor keeps the entry even
     /// when that editor cannot open this resource: it may open another resource the glob covers.
-    pub(super) fn set_default_editor(&mut self, resource: &Value, editor_id: &str, diff: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_default_editor(&mut self, resource: &Value, editor_id: &str, diff: bool, window: Option<&mut Window>, cx: &mut Context<Self>) {
         // An association saved to settings.json before the watcher reloads it must not be overwritten by the
         // whole-map write below, so the changed files are read first and their change applied.
-        self.reload_changed_settings_files(cx);
+        match window {
+            Some(window) => self.reload_changed_settings_files_in_window(window, cx),
+            None => self.reload_changed_settings_files(cx),
+        }
         let Ok((scheme, path)) = uri_parts(resource) else { return };
         let setting = if diff { DIFF_ASSOCIATIONS_SETTING } else { ASSOCIATIONS_SETTING };
         let (default_id, pattern) = self.default_editor(scheme, &path, true, diff);
@@ -892,24 +895,35 @@ impl Workbench {
             || self.lower_layer_defines_association(setting, &pattern, editor_id);
         if editor_id == natural_id && !fallback_wins {
             if associations.remove(&pattern).is_some() {
-                return self.update_setting(setting, Value::Object(associations));
+                return self.write_editor_associations(setting, associations);
             }
             if default_id == editor_id {
                 return;
             }
         }
         associations.insert(pattern, json!(editor_id));
-        self.update_setting(setting, Value::Object(associations));
+        self.write_editor_associations(setting, associations);
     }
 
     /// Not upstream: the all-files default is the `*` association, the other associations kept, so a per-extension
     /// one (a longer glob) still overrides it. The text editor is written too, not removed: without `*` a file
     /// with a natural custom default, a `.md` say, would keep that editor instead of opening as text.
-    pub(super) fn set_default_editor_for_all_files(&mut self, editor_id: &str, cx: &mut Context<Self>) {
-        self.reload_changed_settings_files(cx);
+    pub(super) fn set_default_editor_for_all_files(&mut self, editor_id: &str, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        match window {
+            Some(window) => self.reload_changed_settings_files_in_window(window, cx),
+            None => self.reload_changed_settings_files(cx),
+        }
         let mut associations = self.associations_to_write(ASSOCIATIONS_SETTING);
         associations.insert(ALL_FILES_PATTERN.to_owned(), json!(editor_id));
-        self.update_setting(ASSOCIATIONS_SETTING, Value::Object(associations));
+        self.write_editor_associations(ASSOCIATIONS_SETTING, associations);
+    }
+
+    /// The associations written, a failure shown to the user instead of only logged: the pick they just made
+    /// silently not applying is worse than the notification.
+    fn write_editor_associations(&mut self, setting: &str, associations: serde_json::Map<String, Value>) {
+        if let Err(error) = self.try_update_setting(setting, Value::Object(associations)) {
+            self.notify_error(error);
+        }
     }
 
     /// The associations of the layer `update_setting` writes to, so writing one glob never copies another layer's
