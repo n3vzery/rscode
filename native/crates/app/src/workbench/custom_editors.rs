@@ -871,7 +871,7 @@ impl Workbench {
     pub(super) fn set_default_editor(&mut self, resource: &Value, editor_id: &str, diff: bool, window: Option<&mut Window>, cx: &mut Context<Self>) {
         // An association saved to settings.json before the watcher reloads it must not be overwritten by the
         // whole-map write below, so the changed files are read first and their change applied.
-        match window {
+        match window.as_deref_mut() {
             Some(window) => self.reload_changed_settings_files_in_window(window, cx),
             None => self.reload_changed_settings_files(cx),
         }
@@ -911,7 +911,7 @@ impl Workbench {
     /// one (a longer glob) still overrides it. The text editor is written too, not removed: without `*` a file
     /// with a natural custom default, a `.md` say, would keep that editor instead of opening as text.
     pub(super) fn set_default_editor_for_all_files(&mut self, editor_id: &str, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        match window {
+        match window.as_deref_mut() {
             Some(window) => self.reload_changed_settings_files_in_window(window, cx),
             None => self.reload_changed_settings_files(cx),
         }
@@ -928,14 +928,19 @@ impl Workbench {
     /// restarting the host when the first folder changed, as the watcher's reload does.
     fn write_editor_associations(&mut self, setting: &str, associations: serde_json::Map<String, Value>, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let before = self.model_creation_options();
-        if let Err(error) = self.try_update_setting(setting, Value::Object(associations)) {
-            self.notify_error(error);
-            cx.notify();
-            return;
-        }
+        let change = match self.try_update_setting(setting, Value::Object(associations)) {
+            Ok(change) => change,
+            Err(error) => {
+                self.notify_error(error);
+                cx.notify();
+                return;
+            }
+        };
         let folders_changed = self.settings.lock().unwrap().workspace.as_ref().map(|workspace| &workspace.folders) != self.workspace().map(|workspace| &workspace.folders);
         if folders_changed {
-            self.workspace_folders_changed(&config::model::Change::default(), before, window, cx);
+            // The write's own change, not an empty one: the folder settings it reloaded (files.associations
+            // among them) reach their listeners through workspace_folders_changed.
+            self.workspace_folders_changed(&change, before, window, cx);
         }
     }
 

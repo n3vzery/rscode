@@ -478,9 +478,10 @@ impl Workbench {
         }
     }
 
-    /// `update_setting`, the failure returned for the caller to surface; an active layout's failure is already
-    /// surfaced by `layout_write_error`, so it is not returned again.
-    pub(super) fn try_update_setting(&mut self, key: &str, value: Value) -> Result<(), String> {
+    /// `update_setting`, the failure returned for the caller to surface and the change for a caller whose
+    /// follow-up applies it; an active layout's failure is already surfaced by `layout_write_error`, so it is
+    /// not returned again.
+    pub(super) fn try_update_setting(&mut self, key: &str, value: Value) -> Result<config::model::Change, String> {
         let mut settings = self.settings.lock().unwrap();
         match settings.update_value_derived(key, Some(&value)) {
             Ok(change) if !change.is_empty() => {
@@ -488,14 +489,14 @@ impl Workbench {
                 if let Some(tree) = &self.folder {
                     tree.invalidate_rows();
                 }
-                Ok(())
+                Ok(change)
             }
-            Ok(_) => Ok(()),
+            Ok(change) => Ok(change),
             Err(error) if settings.is_active_layout_setting(key) => {
                 let id = settings.layout_settings().expect("active layout").id.clone();
                 drop(settings);
                 self.layout_write_error(&id, error);
-                Ok(())
+                Ok(config::model::Change::default())
             }
             Err(error) => Err(error),
         }
