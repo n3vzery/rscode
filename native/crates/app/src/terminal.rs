@@ -202,6 +202,10 @@ impl FinishedCommand {
     fn lines_mut(&mut self) -> [&mut Option<i64>; 4] {
         [&mut self.prompt_line, &mut self.command_line, &mut self.executed_line, &mut self.end_line]
     }
+
+    fn last_line(&self) -> Option<i64> {
+        [self.prompt_line, self.command_line, self.executed_line, self.end_line].into_iter().flatten().max()
+    }
 }
 
 /// An erase the parser is about to apply: CSI `2J` (the display) or `3J` (the scrollback).
@@ -660,7 +664,12 @@ impl TerminalInstance {
     fn erase_commands(&mut self, erase: Erase, history: i64) {
         match erase {
             Erase::Display => {
-                for command in self.commands.iter_mut().chain([&mut self.current]) {
+                // Command lines grow with time, so only the newest commands can reach the viewport:
+                // the walk stops at the first one that ends in the scrollback.
+                for command in std::iter::once(&mut self.current).chain(self.commands.iter_mut().rev()) {
+                    if command.last_line().is_some_and(|line| line < history) {
+                        break;
+                    }
                     for line in command.lines_mut() {
                         if line.is_some_and(|line| line >= history) {
                             *line = None;
@@ -669,8 +678,13 @@ impl TerminalInstance {
                 }
                 if matches!(self.current_mark, marks::CurrentMark::Line(line) if line >= history) {
                     self.current_mark = marks::CurrentMark::Bottom;
-                    self.navigation_highlight = None;
                 }
+                // The highlight goes with the rows it covers, whatever mark anchored it; a highlight
+                // spanning the boundary keeps its scrollback rows.
+                self.navigation_highlight = self.navigation_highlight.take().and_then(|highlight| {
+                    let rows = highlight.rows;
+                    (*rows.start() < history).then(|| marks::NavigationHighlight { rows: *rows.start()..=(*rows.end()).min(history - 1), ..highlight })
+                });
             }
             Erase::Scrollback => {
                 for command in self.commands.iter_mut().chain([&mut self.current]) {
@@ -931,6 +945,9 @@ impl TerminalInstance {
 
     /// xterm.js `clear`: the cursor's line becomes the buffer's first and the scrollback goes.
     pub fn clear(&mut self) {
+        // The synthetic sequences below abort any sequence the PTY split at the parser; the scanner
+        // forgets it too, so its continuation in the next chunk is not read as a completed erase.
+        self.erase_scan = EraseScan::default();
         self.term.release_render_hold();
         let cursor = self.term.cursor().point;
         // xtermTerminal.ts `clear` also clears the command detection capability's commands; their lines are

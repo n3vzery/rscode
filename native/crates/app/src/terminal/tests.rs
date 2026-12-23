@@ -501,9 +501,15 @@ fn erasing_the_display_drops_the_commands_it_covers() {
     let command = |prompt_line| FinishedCommand { prompt_line: Some(prompt_line), exit_code: Some(0), ..Default::default() };
     instance.commands = vec![command(0), command(history + 1)];
     instance.current = command(history + 2);
+    let highlight = |rows| Some(marks::NavigationHighlight { rows, outline_until: Instant::now() });
+    instance.navigation_highlight = highlight(0..=history + 1);
     instance.process(b"\x1b[H\x1b[2J", &colors);
     assert_eq!(instance.commands.iter().map(|command| command.prompt_line).collect::<Vec<_>>(), [Some(0), None], "the viewport line goes, the scrollback one stays, records keep their positions");
     assert_eq!(instance.current.prompt_line, None);
+    assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(0..=history - 1), "a highlight spanning the boundary keeps its scrollback rows");
+    instance.navigation_highlight = highlight(history..=history + 1);
+    instance.process(b"\x1b[2J", &colors);
+    assert!(instance.navigation_highlight.is_none(), "a highlight on erased rows goes, whatever mark anchored it");
     instance.commands[0].executed_line = Some(history);
     instance.process(b"\x1b[3J", &colors);
     assert_eq!(instance.commands[0].prompt_line, None, "the scrollback line goes with the scrollback");
@@ -514,6 +520,11 @@ fn erasing_the_display_drops_the_commands_it_covers() {
     instance.process(b"some output before the erase\x1b[2", &colors);
     instance.process(b"J", &colors);
     assert_eq!(instance.commands[0].prompt_line, None, "a split sequence still erases, without slicing the new chunk by the old offset");
+    instance.process(b"\x1b[2", &colors);
+    instance.clear();
+    instance.commands = vec![command(0)];
+    instance.process(b"J", &colors);
+    assert_eq!(instance.commands[0].prompt_line, Some(0), "Clear aborts the split sequence at the scanner as at the parser, so its continuation erases nothing");
 }
 
 /// The `clear` command itself: its prompt is erased by its own output, so the finished command it records
