@@ -180,8 +180,7 @@ impl Workbench {
                     };
                     match direction {
                         Some(direction) => workbench.text_undo(direction, window, cx),
-                        // editorExtensions.ts `SelectAllCommand` sets the selection without revealing it, so the
-                        // viewport stays where the user was reading (rscode#1687).
+                        // coreCommands.ts `SelectAll` sets the cursor states without a reveal (rscode#1687).
                         None => workbench.run_on_active_editor_revealing(command, Reveal::Nothing, cx),
                     }
                 }

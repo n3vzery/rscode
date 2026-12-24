@@ -241,7 +241,7 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
     assert_eq!(cursor_and_scroll(&workbench, cx).2, clamped_end, "rejected calls do not scroll");
 }
 
-/// editorExtensions.ts `SelectAllCommand` (rscode#1687): selecting everything sets the selection to the whole
+/// coreCommands.ts `SelectAll` (rscode#1687): selecting everything sets the selection to the whole
 /// document without revealing its head, so a viewport scrolled to the middle stays there.
 #[gpui::test]
 fn select_all_keeps_the_viewport_where_it_was(cx: &mut TestAppContext) {
