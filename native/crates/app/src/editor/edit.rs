@@ -400,31 +400,82 @@ impl OpenEditor {
     /// The word highlights of the primary selection (wordHighlighter.ts `_run`): none for a multi-line selection
     /// or one that reaches past the word at its start.
     pub fn refresh_highlights(&mut self) {
-        // wordHighlighter.ts `createWordHighlighterIfPossible`: none for a model too large for tokenization.
+        if let Some((version, word)) = self.refresh_highlights_inner() {
+            let found = super::word_occurrences(&self.document().lines, &word);
+            self.apply_word_query(version, word, found);
+        }
+    }
+
+    /// `refresh_highlights` without the whole-document scan: the cached query, the `off` gate and the
+    /// no-word case are settled here, and an uncached scan is handed back as the model version and the
+    /// word for the caller to snapshot and scan off the render path (docs/performance.md: no work in
+    /// proportion to the whole document on the main thread in a hot path), then apply with
+    /// `apply_word_query` once it has checked the editor still shows that model at that version with
+    /// that word at its cursor. The stale highlights are cleared meanwhile, so a re-enable never keeps
+    /// showing the previous word's occurrences while the scan runs.
+    pub fn refresh_highlights_pending(&mut self) -> Option<(u32, String)> {
+        let pending = self.refresh_highlights_inner()?;
+        self.clear_highlights();
+        Some(pending)
+    }
+
+    /// This editor's own cached textual occurrences of `word` at `version`, if its query ran: the
+    /// fallback a declined provider answer restores, never the highlights another editor published
+    /// into this one, which belong to that editor's cursor.
+    pub fn cached_word_query(&self, version: u32, word: &str) -> Option<Vec<(usize, std::ops::Range<usize>)>> {
+        self.word_query.as_ref().filter(|(queried, queried_word, _)| *queried == version && queried_word == word).map(|(_, _, found)| found.clone())
+    }
+
+    fn refresh_highlights_inner(&mut self) -> Option<(u32, String)> {
+        // wordHighlighter.ts `createWordHighlighterIfPossible`: no highlighter when
+        // `editor.occurrencesHighlight` is `off`, and none for a model too large for tokenization. This is
+        // the one gate for the textual scan: cursor moves and other editor paths call this directly, without
+        // the workbench refresh, whose own `off` check only stops the provider query and its shared state.
+        if self.occurrences_highlight_off {
+            self.clear_highlights();
+            return None;
+        }
         if self.document().too_large_for_tokenization {
-            return;
+            return None;
+        }
+        let Some(word) = self.highlight_word() else {
+            self.clear_highlights();
+            return None;
+        };
+        let version = self.text_model().version_id;
+        if let Some((_, _, found)) = self.word_query.as_ref().filter(|(queried, queried_word, _)| *queried == version && *queried_word == word) {
+            self.set_highlights(found.clone());
+            return None;
+        }
+        Some((version, word))
+    }
+
+    /// The word `refresh_highlights` would query: none while `off`, for a model too large for
+    /// tokenization, or for a multi-line selection or one that reaches past the word at its start.
+    pub fn highlight_word(&self) -> Option<String> {
+        if self.occurrences_highlight_off || self.document().too_large_for_tokenization {
+            return None;
         }
         let selection = self.selection();
         let (start, end) = (selection.start(), selection.end());
         let document = self.document();
         // A highlight command can run after another pane edits the shared model, before this cursor follows the edit.
-        let word = document.lines.get(start.line).and_then(|text| {
+        document.lines.get(start.line).and_then(|text| {
             let pattern = document.word_pattern.as_deref().unwrap_or(&super::in_place_replace::DEFAULT_WORD_REGEXP);
             let range = super::smart_select::pattern_word_at(pattern, text, start.column).filter(|word| start.line == end.line && word.start <= start.column && end.column <= word.end)?;
             Some(text.chars().skip(range.start).take(range.len()).collect::<String>())
-        });
-        drop(document);
-        let Some(word) = word else {
-            self.highlights = Vec::new();
-            return;
-        };
-        let version = self.text_model().version_id;
-        if let Some((_, _, found)) = self.word_query.as_ref().filter(|(queried, queried_word, _)| *queried == version && *queried_word == word) {
-            self.highlights = found.clone();
-            return;
-        }
-        let found = super::word_occurrences(&self.document().lines, &word);
-        self.highlights = found.clone();
+        })
+    }
+
+    /// Shows a textual query's occurrences and caches them for the same word and version.
+    pub fn apply_word_query(&mut self, version: u32, word: String, found: Vec<(usize, std::ops::Range<usize>)>) {
+        self.set_highlights(found.clone());
+        self.cache_word_query(version, word, found);
+    }
+
+    /// Caches a textual query's occurrences without showing them, for a scan that finished while a
+    /// provider query owned the display.
+    pub fn cache_word_query(&mut self, version: u32, word: String, found: Vec<(usize, std::ops::Range<usize>)>) {
         self.word_query = Some((version, word, found));
     }
 
@@ -1244,7 +1295,7 @@ impl OpenEditor {
         cursor::normalize(&mut self.selections, &mut self.last_added);
         self.validate_auto_closed();
         self.leftovers.clear();
-        self.highlights.clear();
+        self.clear_highlights();
         if !logged {
             return self.refresh_folding_ranges();
         }
@@ -1260,7 +1311,7 @@ impl OpenEditor {
         cursor::normalize(&mut self.selections, &mut self.last_added);
         self.validate_auto_closed();
         self.leftovers.clear();
-        self.highlights.clear();
+        self.clear_highlights();
         let mut model = self.text_model_mut();
         let document = &model.document;
         let indentation = document.indentation;
@@ -1640,7 +1691,10 @@ pub(super) mod tests {
         };
         let mut group = EditorGroup::default();
         group.open(document, true);
-        group.editors.remove(0)
+        let mut editor = group.editors.remove(0);
+        // The workbench applies `editor.occurrencesHighlight` (on here) before the first highlight refresh.
+        editor.occurrences_highlight_off = false;
+        editor
     }
 
     fn at(line: usize, column: usize) -> Position {
