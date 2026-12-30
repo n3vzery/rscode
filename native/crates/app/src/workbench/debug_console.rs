@@ -586,7 +586,14 @@ impl Workbench {
             move |_, window, cx| {
                 let max_offset = f32::from(scroll.max_offset().y);
                 let offset = f32::from(scroll.offset().y);
-                let reveal = drawn.borrow().as_ref().is_some_and(|previous| previous.max_offset != max_offset && previous.max_offset + offset <= 2. && max_offset + offset > 2.);
+                let mut drawn = drawn.borrow_mut();
+                let reveal = drawn.as_ref().is_some_and(|previous| previous.max_offset != max_offset && previous.max_offset + offset <= 2. && max_offset + offset > 2.);
+                // Record the measured maximum once the reveal condition has used the old one, so a later
+                // small scroll up is not read as still sitting on the previous bottom.
+                if let Some(previous) = drawn.as_mut() {
+                    previous.max_offset = max_offset;
+                }
+                drop(drawn);
                 if reveal {
                     scroll.scroll_to_bottom();
                     super::part_view::redraw_after_frame(window, cx);
@@ -1265,6 +1272,22 @@ mod tests {
         cx.run_until_parked();
         let (offset, max) = scroll(cx);
         assert_eq!(offset, -max, "a continuation chunk at the bottom stays in view");
+        // Scrolling up by less than the height the followed output added pauses following instead of
+        // snapping back to the bottom on the next draw.
+        workbench.update(cx, |workbench, cx| {
+            let max = workbench.debug_console.scroll.max_offset().y;
+            workbench.debug_console.scroll.set_offset(gpui::point(px(0.), -max + px(10.)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let (offset, max) = scroll(cx);
+        assert_eq!(offset, -max + 10., "a small scroll up after followed output does not snap back");
+        workbench.update(cx, |workbench, cx| {
+            let max = workbench.debug_console.scroll.max_offset().y;
+            workbench.debug_console.scroll.set_offset(gpui::point(px(0.), -max));
+            cx.notify();
+        });
+        cx.run_until_parked();
         // A height change without an element change reveals the bottom only from the bottom.
         workbench.update(cx, |workbench, cx| {
             workbench.debug_console.find.open = true;
