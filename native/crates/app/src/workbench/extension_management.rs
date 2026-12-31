@@ -225,7 +225,9 @@ impl Workbench {
             if !matches!(answer.await, Ok((0, _))) {
                 return drop(sender.send(Err(serialized_error("Canceled"))));
             }
-            let Ok(Outcome::Pending(installed)) = workbench.update(cx, |workbench, cx| workbench.install_from_gallery(id, version, pre_release, None, cx)) else {
+            // Install from the store the prompt named, not whichever store answers first now.
+            let store = (!extension.store.is_empty()).then(|| extension.store.clone());
+            let Ok(Outcome::Pending(installed)) = workbench.update(cx, |workbench, cx| workbench.install_from_gallery(id, version, pre_release, store, cx)) else {
                 return;
             };
             let _ = sender.send(installed.await.unwrap_or(Ok(Value::Null)));

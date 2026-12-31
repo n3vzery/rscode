@@ -348,6 +348,16 @@ pub enum Lock {
 /// What `Stores::updates` asks of an installed extension: its id, uuid and channel, and the store its install recorded.
 pub type UpdateQuery = (ExtensionInfo, Option<String>);
 
+/// What an update check found, and the stores that failed to answer: a partial answer keeps its matches
+/// and still reports the failure, so an incomplete check never looks successful.
+#[derive(Debug, Default)]
+pub struct UpdateCheck {
+    /// The latest compatible version of each installed extension a store answered for.
+    pub extensions: Vec<GalleryExtension>,
+    /// One error per store that failed, in the order the stores were asked.
+    pub errors: Vec<anyhow::Error>,
+}
+
 /// The `UpdateQuery` of an installed extension.
 pub fn update_query(extension: &ScannedExtension) -> UpdateQuery {
     let info = ExtensionInfo {
@@ -668,7 +678,7 @@ impl Stores {
 
     /// The latest compatible version of each installed user extension in the store it came from; one not installed from
     /// a store asks the enabled stores in order. An extension whose store is disabled or removed is not asked for.
-    pub fn updates(&self, installed: &[UpdateQuery]) -> anyhow::Result<Vec<GalleryExtension>> {
+    pub fn updates(&self, installed: &[UpdateQuery]) -> UpdateCheck {
         let mut by_store: Vec<(&Store, Vec<ExtensionInfo>)> = Vec::new();
         let mut storeless = Vec::new();
         for (info, store) in installed {
@@ -689,18 +699,24 @@ impl Stores {
                 Err(error) => errors.push(error),
             }
         }
-        if !storeless.is_empty() {
-            match self.get_extensions(&storeless, true) {
-                Ok(extensions) => found.extend(extensions),
-                Err(error) => errors.push(error),
+        // A storeless extension belongs to the first enabled store that has it, so a store that fails
+        // ends the lookup for the ids still left: a later store must not take them over (rscode#2118).
+        let mut storeless_found: Vec<GalleryExtension> = Vec::new();
+        for store in self.enabled() {
+            let wanted: Vec<ExtensionInfo> = storeless.iter().filter(|info| !storeless_found.iter().any(|extension| extension.id.eq_ignore_ascii_case(&info.id))).cloned().collect();
+            if wanted.is_empty() {
+                break;
+            }
+            match self.ask(store, &wanted, true) {
+                Ok(extensions) => storeless_found.extend(extensions),
+                Err(error) => {
+                    errors.push(error);
+                    break;
+                }
             }
         }
-        if found.is_empty()
-            && let Some(error) = errors.into_iter().next()
-        {
-            return Err(error);
-        }
-        Ok(found)
+        found.extend(storeless.iter().filter_map(|info| storeless_found.iter().find(|extension| extension.id.eq_ignore_ascii_case(&info.id)).cloned()));
+        UpdateCheck { extensions: found, errors }
     }
 
     /// The client of the store an extension came from.

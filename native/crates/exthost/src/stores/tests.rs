@@ -306,7 +306,7 @@ fn updates_ask_only_the_store_an_extension_came_from() {
     off.enabled = false;
     let stores = Stores::new(vec![vscode_store("first", &first), vscode_store("second", &second), off], VERSION);
     let installed = [installed("a.html", Some("second")), installed("a.toml", None), installed("a.css", Some("off")), installed("a.js", Some("gone"))];
-    let updates = stores.updates(&installed.iter().map(update_query).collect::<Vec<_>>()).unwrap();
+    let updates = stores.updates(&installed.iter().map(update_query).collect::<Vec<_>>()).extensions;
     let found: Vec<(&str, &str)> = updates.iter().map(|extension| (extension.id.as_str(), extension.store.as_str())).collect();
     assert_eq!(found, [("a.html", "second"), ("a.toml", "first")]);
     assert!(!first_requests.lock().unwrap().iter().any(|body| body.contains("a.html")), "an extension of the second store is not asked of the first");
@@ -321,11 +321,30 @@ fn a_dropped_answer_does_not_move_an_extension_to_the_next_store() {
         "/vscode/a/html/latest" => Answer::Body(gallery_entry("a.html", &[], &[]).to_string().into_bytes()),
         _ => Answer::Cut,
     });
-    let second = serve_gallery(entries(&["a.toml"]));
+    let (second, second_requests) = serve_logged_gallery(entries(&["a.toml"]));
     let stores = Stores::new(vec![vscode_store("first", &first), vscode_store("second", &second)], VERSION);
-    let updates = stores.updates(&[update_query(&installed("a.html", None)), update_query(&installed("a.toml", None))]);
-    let error = updates.map(|found| found.iter().map(|extension| format!("{} from {}", extension.id, extension.store)).collect::<Vec<_>>()).unwrap_err();
-    assert!(error.to_string().starts_with("first: "), "{error}");
+    let check = stores.updates(&[update_query(&installed("a.html", None)), update_query(&installed("a.toml", None))]);
+    assert!(check.extensions.is_empty(), "no update comes from the second store");
+    assert_eq!(check.errors.len(), 1);
+    assert!(check.errors[0].to_string().starts_with("first: "), "{}", check.errors[0]);
+    // The only storeless extension is in the second store, which is still not asked after the first fails.
+    let check = stores.updates(&[update_query(&installed("a.toml", None))]);
+    assert!(check.extensions.is_empty());
+    assert_eq!(check.errors.len(), 1);
+    assert!(check.errors[0].to_string().starts_with("first: "), "{}", check.errors[0]);
+    assert!(second_requests.lock().unwrap().is_empty(), "a later store is not asked once an earlier one failed");
+    // A partial answer keeps its matches and still reports the store that failed for the ids left.
+    let first = serve_gallery(entries(&["a.html"]));
+    let stores = Stores::new(vec![vscode_store("first", &first), vscode_store("second", &closed_url())], VERSION);
+    let check = stores.updates(&[update_query(&installed("a.html", None)), update_query(&installed("a.toml", None))]);
+    assert_eq!(check.extensions.iter().map(|extension| (extension.id.as_str(), extension.store.as_str())).collect::<Vec<_>>(), [("a.html", "first")]);
+    assert_eq!(check.errors.len(), 1);
+    assert!(check.errors[0].to_string().starts_with("second: "), "{}", check.errors[0]);
+    // The same holds when the failed store is the recorded one and another store answered.
+    let check = stores.updates(&[update_query(&installed("a.html", Some("first"))), update_query(&installed("a.toml", Some("second")))]);
+    assert_eq!(check.extensions.iter().map(|extension| (extension.id.as_str(), extension.store.as_str())).collect::<Vec<_>>(), [("a.html", "first")]);
+    assert_eq!(check.errors.len(), 1);
+    assert!(check.errors[0].to_string().starts_with("second: "), "{}", check.errors[0]);
 }
 
 /// A store answers only for the ids it was asked: its row for another store's extension is no update.
@@ -334,7 +353,7 @@ fn a_store_cannot_update_an_extension_of_another_store() {
     let first = serve_gallery(entries(&["a.toml"]));
     let second = serve_gallery(vec![("a.html".into(), gallery_entry("a.html", &[], &[])), ("a.html".into(), gallery_entry("a.toml", &[], &[]))]);
     let stores = Stores::new(vec![vscode_store("first", &first), vscode_store("second", &second)], VERSION);
-    let updates = stores.updates(&[update_query(&installed("a.html", Some("second"))), update_query(&installed("a.toml", Some("first")))]).unwrap();
+    let updates = stores.updates(&[update_query(&installed("a.html", Some("second"))), update_query(&installed("a.toml", Some("first")))]).extensions;
     let found: Vec<(&str, &str)> = updates.iter().map(|extension| (extension.id.as_str(), extension.store.as_str())).collect();
     assert_eq!(found, [("a.html", "second"), ("a.toml", "first")]);
 }
@@ -348,7 +367,7 @@ fn a_renamed_store_keeps_its_extensions_updating() {
     for user in [before, after] {
         let (stores, _) = merged(&product(), &user);
         assert!(matches!(stores.installed_store(&installed[0]), InstalledStore::Enabled(store) if store.id == "mirror"));
-        assert_eq!(stores.updates(&[update_query(&installed[0])]).unwrap().iter().map(|extension| extension.store.as_str()).collect::<Vec<_>>(), ["mirror"]);
+        assert_eq!(stores.updates(&[update_query(&installed[0])]).extensions.iter().map(|extension| extension.store.as_str()).collect::<Vec<_>>(), ["mirror"]);
     }
 }
 
@@ -543,9 +562,9 @@ fn zed_registry_rejects_invalid_versions_and_updates_only_from_its_recorded_stor
     let (url, _) = serve_zed(vec![zed_row("toml", "1.1.0", &["grammars"], None), zed_row("bad", "1.0.0\\bad", &["grammars"], None)], Vec::new());
     let stores = Stores::new(vec![zed_store(&url)], VERSION);
     assert!(stores.installable_extension("zed.bad", None, false, None).is_err());
-    let updates = stores.updates(&[update_query(&installed("zed.toml", Some("zed-local")))]).unwrap();
+    let updates = stores.updates(&[update_query(&installed("zed.toml", Some("zed-local")))]).extensions;
     assert_eq!(updates[0].version, "1.1.0");
-    assert!(stores.updates(&[update_query(&installed("zed.toml", Some("removed")))]).unwrap().is_empty());
+    assert!(stores.updates(&[update_query(&installed("zed.toml", Some("removed")))]).extensions.is_empty());
 }
 
 #[test]
