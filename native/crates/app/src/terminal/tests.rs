@@ -800,42 +800,30 @@ const COMMAND_END: &[u8] = b"\x1b]633;D;0\x07";
 #[test]
 fn raising_the_limit_moves_decorations_and_sticky_scroll_below_newly_visible_history() {
     let colors = dark_colors();
-    let mut instance = small_scrollback_terminal();
-    // Ghostty already has more rows than the configured six before the first prompt.
-    instance.process(&b"\r\n".repeat(15), &colors);
-    instance.process(COMMAND_START, &colors);
-    instance.process(b"one\r\ntwo\r\nthree\r\n", &colors);
-    instance.process(COMMAND_END, &colors);
-    assert_eq!(instance.decorated_commands(), [(Some(0), 5, Some(0))]);
-    assert_eq!(instance.sticky_scroll(3, &[]).unwrap().start, 5);
+    for alternate in [false, true] {
+        let mut instance = small_scrollback_terminal();
+        // Ghostty already has more rows than the configured six before the first prompt.
+        instance.process(&b"\r\n".repeat(15), &colors);
+        instance.process(COMMAND_START, &colors);
+        instance.process(b"one\r\ntwo\r\nthree\r\n", &colors);
+        instance.process(COMMAND_END, &colors);
+        assert_eq!(instance.decorated_commands(), [(Some(0), 5, Some(0))]);
+        assert_eq!(instance.sticky_scroll(3, &[]).unwrap().start, 5);
 
-    instance.configure(Config { scrolling_history: 12, ..Config::default() });
-    assert_eq!(instance.term.history_size(), 12);
-    assert_eq!(instance.decorated_commands(), [(Some(0), 11, Some(0))]);
-    let sticky = instance.sticky_scroll(3, &[]).unwrap();
-    assert_eq!(sticky.start, 11);
-    assert_eq!(instance.row_text(sticky.start), "$ run");
-    assert_eq!(instance.erase_visits, 0);
-}
-
-#[test]
-fn raising_the_limit_on_the_alternate_screen_moves_decorations_on_return() {
-    let colors = dark_colors();
-    let mut instance = small_scrollback_terminal();
-    instance.process(&b"\r\n".repeat(15), &colors);
-    instance.process(COMMAND_START, &colors);
-    instance.process(b"one\r\ntwo\r\nthree\r\n", &colors);
-    instance.process(COMMAND_END, &colors);
-    assert_eq!(instance.decorated_commands(), [(Some(0), 5, Some(0))]);
-
-    instance.process(b"\x1b[?1049h", &colors);
-    instance.configure(Config { scrolling_history: 12, ..Config::default() });
-    instance.process(b"\x1b[?1049l", &colors);
-    assert_eq!(instance.term.history_size(), 12);
-    assert_eq!(instance.decorated_commands(), [(Some(0), 11, Some(0))]);
-    let sticky = instance.sticky_scroll(3, &[]).unwrap();
-    assert_eq!(sticky.start, 11);
-    assert_eq!(instance.row_text(sticky.start), "$ run");
+        if alternate {
+            instance.process(b"\x1b[?1049h", &colors);
+        }
+        instance.configure(Config { scrolling_history: 12, ..Config::default() });
+        if alternate {
+            instance.process(b"\x1b[?1049l", &colors);
+        }
+        assert_eq!(instance.term.history_size(), 12);
+        assert_eq!(instance.decorated_commands(), [(Some(0), 11, Some(0))]);
+        let sticky = instance.sticky_scroll(3, &[]).unwrap();
+        assert_eq!(sticky.start, 11);
+        assert_eq!(instance.row_text(sticky.start), "$ run");
+        assert_eq!(instance.erase_visits, 0);
+    }
 }
 
 #[test]
@@ -969,6 +957,53 @@ fn normal_command_rows_follow_a_scroll_before_an_alternate_screen_resize() {
     assert_eq!(instance.decorated_commands(), [(Some(0), 7, Some(0))]);
     assert_eq!(instance.row_text(7), "$ run");
     assert_eq!(instance.row_text(8), "before");
+}
+
+#[test]
+fn raising_scrollback_in_vim_rebases_normal_commands_and_navigation_once() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(&b"\r\n".repeat(15), &colors);
+    instance.process(COMMAND_START, &colors);
+    instance.process(COMMAND_END, &colors);
+    instance.process(b"before\r\n\x1b]633;A\x07$ \x1b]633;B\x07vim\r\n\x1b]633;C\x07", &colors);
+    assert_eq!(instance.decorated_commands(), [(Some(0), 6, Some(0)), (None, 8, None)]);
+    instance.current_mark = marks::CurrentMark::Line(8);
+    instance.navigation_highlight = Some(marks::NavigationHighlight { rows: 6..=8, outline_until: Instant::now() });
+
+    // The last normal line evicts one row before the switch. Growing history
+    // exposes six earlier rows, even though the active buffer has no scrollback.
+    instance.process(b"output\r\n\x1b[?1049hvim", &colors);
+    assert!(instance.term.mode().contains(TermMode::ALT_SCREEN));
+    instance.configure(Config { scrolling_history: 12, ..Config::default() });
+    instance.process(b"\x1b[?1049l", &colors);
+    assert_eq!(instance.term.history_size(), 12);
+    assert_eq!(instance.decorated_commands(), [(Some(0), 11, Some(0)), (None, 13, None)]);
+    assert_eq!(instance.command_row(instance.current.command_line), Some(13));
+    assert_eq!(instance.command_row(instance.current.executed_line), Some(14));
+    assert_eq!(instance.row_text(11), "$ run");
+    assert_eq!(instance.row_text(13), "$ vim");
+    assert_eq!(instance.row_text(14), "output");
+    assert_eq!(instance.current_mark, marks::CurrentMark::Line(13));
+    assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(11..=13));
+    assert_eq!(instance.erase_visits, 0);
+}
+
+#[test]
+fn raising_scrollback_in_vim_cannot_revive_a_prompt_evicted_on_entry() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(COMMAND_START, &colors);
+    instance.process(COMMAND_END, &colors);
+    instance.process(&b"\r\n".repeat(8), &colors);
+    assert_eq!(instance.command_start_row(&instance.commands[0]), Some(0));
+    instance.process(b"\r\n\x1b[?1049h", &colors);
+    instance.configure(Config { scrolling_history: 12, ..Config::default() });
+    instance.process(b"\x1b[?1049l", &colors);
+    assert_eq!(instance.term.history_size(), 7);
+    assert_eq!(instance.row_text(0), "$ run");
+    assert_eq!(instance.command_start_row(&instance.commands[0]), None);
+    assert_eq!(instance.command_row(instance.commands[0].end_line), Some(1));
 }
 
 /// The commands' outputs together are the end of all that the commands printed, cut at the limit alone.

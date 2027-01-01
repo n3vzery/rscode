@@ -143,12 +143,6 @@ pub struct TerminalInstance {
     /// Oldest logical row that can still own a marker. Growing scrollback can expose
     /// older rows that Ghostty kept on a page, but cannot restore their markers.
     command_floor: i64,
-    /// The normal screen's history size when last seen; the alternate screen reports
-    /// its own, so a scrollback limit change there reconciles against this on return.
-    normal_history: i64,
-    /// A scrollback limit changed on the alternate screen, with the normal history
-    /// size from before it. The marker shift waits for the normal screen.
-    pending_history: Option<i64>,
     #[cfg(test)]
     erase_visits: usize,
     /// The bytes of output that `commands` keep, and how many of the oldest keep none: a trim starts past them.
@@ -360,8 +354,6 @@ impl TerminalInstance {
             marked_commands: BTreeSet::new(),
             command_origin: 0,
             command_floor: 0,
-            normal_history: 0,
-            pending_history: None,
             #[cfg(test)]
             erase_visits: 0,
             finished_output: 0,
@@ -520,12 +512,6 @@ impl TerminalInstance {
             }
         }
         render_hold_released |= self.feed_output(&text[fed..], text.len() - fed, &mut shell_events, colors);
-        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
-            match self.pending_history.take() {
-                Some(before) => self.apply_history_change(self.term.history_size() as i64 - before),
-                None => self.normal_history = self.term.history_size() as i64,
-            }
-        }
         // An erase can end input without an OSC command event.
         input_changed |= self.prompt_input.state() != input_state;
         input_changed |= self.prompt_input.sync(&self.term);
@@ -1014,9 +1000,6 @@ impl TerminalInstance {
             return false;
         }
         self.term.resize(cols, rows);
-        if !self.term.mode().contains(TermMode::ALT_SCREEN) && self.pending_history.is_none() {
-            self.normal_history = self.term.history_size() as i64;
-        }
         if let Some(pty) = &self.pty {
             pty.resize(cols, rows);
         }
@@ -1104,38 +1087,16 @@ impl TerminalInstance {
         let sequences = format!("{}\x1b[3J\x1b[1;{}H", if lines > 0 { format!("\x1b[{lines}S") } else { String::new() }, cursor.column.0 + 1);
         self.term.advance(sequences.as_bytes());
         self.term.clear_selection();
-        if !self.term.mode().contains(TermMode::ALT_SCREEN) && self.pending_history.is_none() {
-            self.normal_history = self.term.history_size() as i64;
-        }
     }
 
     /// The settings xterm.js reads live (`scrollback`, `wordSeparators`, `cursorStyle`, `vtExtensions`) changed.
     pub fn configure(&mut self, config: Config) {
-        let changed = config.scrolling_history != self.term.max_history_size();
-        self.term.set_options(config);
-        if !changed {
-            return;
+        let change = self.term.set_options(config);
+        if change.evicted > 0 {
+            self.erase_commands(Erase::Scrollback, change.evicted as i64);
         }
-        if self.term.mode().contains(TermMode::ALT_SCREEN) {
-            // history_size is the alternate screen's here. The normal screen's retained
-            // history still grows or shrinks under the new limit, so shift its markers
-            // when it becomes active again, against the size it had before the change.
-            self.pending_history.get_or_insert(self.normal_history);
-            return;
-        }
-        let added = self.term.history_size() as i64 - self.normal_history;
-        self.apply_history_change(added);
-    }
-
-    /// The normal screen's history grew or shrank by `added` rows at its top: every
-    /// marker, the current mark and the navigation highlight move with their rows.
-    fn apply_history_change(&mut self, added: i64) {
-        self.normal_history = self.term.history_size() as i64;
+        let added = change.restored as i64;
         if added == 0 {
-            return;
-        }
-        if added < 0 {
-            self.erase_commands(Erase::Scrollback, -added);
             return;
         }
         // The extra rows precede the old buffer. Keep the disposal floor fixed, even

@@ -5,6 +5,7 @@ pub(super) mod grid;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod ime;
 mod pty_turn;
+pub(super) use self::pty_turn::yield_once;
 mod tabs_sash;
 #[cfg(test)]
 pub(super) mod tests;
@@ -1396,6 +1397,7 @@ impl Workbench {
         let Some(index) = view.instances.iter().position(|instance| instance.id == id) else { return };
         view.cancel_smooth_scroll(id);
         let instance = view.instances.remove(index);
+        view.quick_fixes.clear(id);
         view.pane_bounds.remove(&id);
         view.sync_output_timers.remove(&id);
         let in_editor = view.editor_instances.contains(&id);

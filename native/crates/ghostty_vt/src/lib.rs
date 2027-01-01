@@ -492,12 +492,89 @@ struct Render {
 
 pub struct Term {
     selection: Option<selection::Selection>,
-    /// A write can enter the alternate screen after scrolling the normal one. Resolve
-    /// its anchor when the normal screen is active again, including output after the switch.
-    normal_anchor: Option<(usize, TrackedPoint)>,
+    /// Normal output before an alternate-screen switch is accounted for on return.
+    normal_before_alt: Option<NormalRows>,
+    screen_scan: ScreenScan,
+    resize_generation: u64,
     raw: Terminal<'static>,
     config: Config,
     default_colors: Option<DefaultColors>,
+}
+
+struct NormalRows {
+    original: usize,
+    evicted: usize,
+    /// Physical history at the switch, including the rows above the configured limit.
+    history: usize,
+}
+
+/// Changes to the normal buffer's origin, in order. A restored row may already
+/// have lost its marker while the old history limit was in effect.
+#[derive(Default)]
+pub struct HistoryChange {
+    pub evicted: usize,
+    pub restored: usize,
+}
+
+/// A split private CSI can switch screens. Literal `?47h` in output must
+/// never split a parser write or allocate another tracked row.
+#[derive(Clone, Copy, Default)]
+enum ScreenScan {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Private { mode: u16, switch: bool },
+}
+
+impl ScreenScan {
+    /// Only an unfinished prefix matters after a write without eviction tracking.
+    fn keep_tail(&mut self, bytes: &[u8]) {
+        let tail = bytes.rsplit(|&b| !matches!(b, 0x00..=0x1f | 0x7f | 0x9b | b'[' | b'?' | b'0'..=b'9' | b';')).next().unwrap_or_default();
+        if tail.len() != bytes.len() {
+            *self = Self::Ground;
+        }
+        for &byte in tail {
+            let _ = self.step(byte);
+        }
+    }
+
+    fn boundaries<'a>(&'a mut self, bytes: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+        let input: &[u8] = match self {
+            Self::Ground if !bytes.contains(&0x1b) && !bytes.contains(&0x9b) => &[],
+            Self::Ground if !bytes.contains(&b'?') => {
+                self.keep_tail(bytes);
+                &[]
+            }
+            _ => bytes,
+        };
+        input.iter().enumerate().filter_map(move |(offset, &byte)| self.step(byte).map(|after| offset + after))
+    }
+
+    /// Cut before DECSET and after DECRST. Ghostty decides whether the screen changes.
+    fn step(&mut self, byte: u8) -> Option<usize> {
+        *self = match (*self, byte) {
+            (_, 0x1b) => Self::Escape,
+            (_, 0x9b) | (Self::Escape, b'[') => Self::Csi,
+            (_, 0x18 | 0x1a) => Self::Ground,
+            (_, 0x00..=0x1f | 0x7f) => return None,
+            (Self::Csi, b'?') => Self::Private { mode: 0, switch: false },
+            (Self::Private { mode, switch }, b'0'..=b'9') => Self::Private { mode: mode.saturating_mul(10).saturating_add(u16::from(byte - b'0')), switch },
+            (Self::Private { mode, switch }, _) => {
+                let switch = switch || matches!(mode, 47 | 1047 | 1049);
+                match byte {
+                    b';' => Self::Private { mode: 0, switch },
+                    b'h' | b'l' if switch => {
+                        *self = Self::Ground;
+                        return Some(usize::from(byte == b'l'));
+                    }
+                    _ => Self::Ground,
+                }
+            }
+            _ => Self::Ground,
+        };
+        None
+    }
 }
 
 impl Term {
@@ -515,7 +592,7 @@ impl Term {
             .and_then(|effects| effects.with_on_render_hold())
             .unwrap();
         raw.set_scrollback_max_bytes(Some(usize::MAX)).unwrap();
-        let mut term = Term { selection: None, normal_anchor: None, raw, config: Config::default(), default_colors: None };
+        let mut term = Term { selection: None, normal_before_alt: None, screen_scan: ScreenScan::default(), resize_generation: 0, raw, config: Config::default(), default_colors: None };
         term.apply_config(&config);
         term.config = config;
         term
@@ -563,11 +640,29 @@ impl Term {
     }
 
     /// Applies changed options: the scrollback limit, the word separators and the default cursor.
-    pub fn set_options(&mut self, config: Config) {
+    pub fn set_options(&mut self, config: Config) -> HistoryChange {
+        let before = (config.scrolling_history != self.config.scrolling_history).then(|| self.normal_history_size());
         if config != self.config {
             self.apply_config(&config);
             self.config = config;
         }
+        let Some(before) = before else { return HistoryChange::default() };
+        let after = self.normal_history_size();
+        let mut evicted = before.saturating_sub(after);
+        let restored = after.saturating_sub(before);
+        if let Some(rows) = &mut self.normal_before_alt {
+            // Apply output preceding the switch before exposing any older rows.
+            evicted += rows.evicted.min(rows.original);
+            rows.evicted = 0;
+            // A shorter screen may already have displaced rows whose loss is
+            // only observable on return. Keep them in the original count.
+            rows.original = rows.original.saturating_sub(evicted).saturating_add(restored);
+        }
+        HistoryChange { evicted, restored }
+    }
+
+    fn normal_history_size(&self) -> usize {
+        self.normal_before_alt.as_ref().map_or_else(|| self.history_size(), |rows| rows.history.min(self.config.scrolling_history))
     }
 
     fn apply_config(&mut self, config: &Config) {
@@ -615,44 +710,68 @@ impl Term {
 
     /// Parses the program's output.
     pub fn advance(&mut self, bytes: &[u8]) {
-        let screen = self.active_screen();
+        self.screen_scan.keep_tail(bytes);
+        if self.write_to_screen(bytes, self.active_screen()) != Screen::Alternate {
+            self.normal_before_alt = None;
+        }
+    }
+
+    fn write_to_screen(&mut self, bytes: &[u8], screen: Screen) -> Screen {
         self.raw.vt_write(bytes);
+        let next = self.active_screen();
         // xterm.js clears the selection when the other buffer activates.
-        if self.active_screen() != screen {
+        if next != screen {
             self.selection = None;
         }
+        next
     }
 
     /// Parse output and count how many of the old normal-buffer rows fell off the top.
     /// Neither the capped history length nor Ghostty's page-sized pruning gives this
-    /// distance. Follow an old row until the normal screen is active again. A tracked
-    /// blank bottom row would pin it through a height shrink on the alternate screen,
-    /// pushing the prompt into scrollback instead of trimming blank rows, so a chunk
-    /// that can enter the alternate screen anchors the last row with content, or the
-    /// cursor's row when that is lower: trimming stops at either anyway.
+    /// distance. Track the bottom row only while writing to the normal screen.
     pub fn advance_with_eviction(&mut self, bytes: &[u8]) -> usize {
-        let anchor = self.normal_anchor.take().or_else(|| {
-            if self.active_screen() == Screen::Alternate {
-                return None;
+        let mut normal = self.normal_before_alt.take();
+        let mut screen = self.active_screen();
+        let mut start = 0;
+        let mut scan = self.screen_scan;
+        for end in scan.boundaries(bytes).chain(std::iter::once(bytes.len())) {
+            if start == end {
+                continue;
             }
-            let line = if bytes.windows(2).any(|pair| pair == b"[?") {
-                let rows = self.viewport_rows();
-                let content = rows.iter().rposition(|row| row.iter().any(|cell| cell.c != ' ' || !cell.zerowidth.is_empty() || cell.bg != Color::Background));
-                Line(content.map_or(0, |row| row as i32).max(self.cursor().point.line.0))
+            let part = &bytes[start..end];
+            start = end;
+            if screen == Screen::Alternate {
+                screen = self.write_to_screen(part, screen);
+                if screen != Screen::Alternate && let Some(rows) = &mut normal {
+                    // PageList.zig trimTrailingBlankRows would stop at a retained bottom
+                    // pin. Count only the extra rows hidden by resizing the inactive screen.
+                    let hidden = rows.history.saturating_sub(self.config.scrolling_history);
+                    rows.evicted += self.hidden_rows().saturating_sub(hidden);
+                }
+                continue;
+            }
+
+            let history = self.scrollback_rows();
+            let bottom = self.bottommost_line();
+            let old_row = history.min(self.config.scrolling_history) + bottom.0 as usize;
+            let rows = normal.get_or_insert(NormalRows { original: old_row + 1, evicted: 0, history: 0 });
+            let anchor = self.track(Point::new(bottom, Column(0)));
+            screen = self.write_to_screen(part, screen);
+            if screen == Screen::Alternate {
+                rows.history = history;
+            } else if let Some(point) = self.tracked_point(&anchor) {
+                let new_row = self.history_size() as i64 + i64::from(point.line.0);
+                rows.evicted += old_row.saturating_sub(new_row as usize);
             } else {
-                self.bottommost_line()
-            };
-            Some((self.history_size() + line.0 as usize, self.track(Point::new(line, Column(0)))))
-        });
-        self.advance(bytes);
-        if self.active_screen() == Screen::Alternate {
-            self.normal_anchor = anchor;
+                rows.evicted += old_row + 1;
+            }
+        }
+        self.screen_scan = scan;
+        if screen == Screen::Alternate {
+            self.normal_before_alt = normal;
             return 0;
         }
-        let Some((old_row, anchor)) = anchor else { return 0 };
-        let Some(point) = self.tracked_point(&anchor) else { return old_row + 1 };
-        let new_row = self.history_size() as i64 + i64::from(point.line.0);
-        old_row.saturating_sub(new_row as usize)
+        normal.map_or(0, |rows| rows.evicted.min(rows.original))
     }
 
     fn active_screen(&self) -> Screen {
@@ -665,19 +784,26 @@ impl Term {
 
     /// RIS: the screens, modes and colors back to their defaults.
     pub fn reset(&mut self) {
-        self.normal_anchor = None;
+        self.normal_before_alt = None;
+        self.screen_scan = ScreenScan::default();
         self.raw.reset();
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.selection = None;
-        // Only a switch to the alternate screen leaves a normal anchor pending.
-        // Let Ghostty carry it through the resize until we can resolve it on return.
         let size = self.handler().size;
         self.raw.resize(cols.max(1), rows.max(1), size.cell_width, size.cell_height).unwrap();
+        if size.columns != cols || size.rows != rows {
+            self.resize_generation = self.resize_generation.wrapping_add(1);
+        }
         let size = &mut self.handler().size;
         size.rows = rows;
         size.columns = cols;
+    }
+
+    /// Two reads at the same dimensions may span a resize that moved buffer rows.
+    pub fn resize_generation(&self) -> u64 {
+        self.resize_generation
     }
 
     /// The cell size in pixels, for `CSI 14 t` and `CSI 16 t`.

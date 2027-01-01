@@ -1,7 +1,7 @@
 //! quickFix.ts, the builtin actions of terminalQuickFixBuiltinActions.ts and the matching of quickFixAddon.ts
 //! `getQuickFixesForCommand` and terminalCommand.ts `getOutputMatch`: what a finished command's line and output
-//! offer as fixes. Extension providers get their lines from `lines_for_command` and match in the workbench.
-use ghostty_vt::Line;
+//! offer as fixes. Extension providers get their lines from `begin_lines_for_command` and match in the workbench.
+use ghostty_vt::{Line, TermMode};
 use regex::Regex;
 
 use super::{FinishedCommand, TerminalInstance};
@@ -13,6 +13,54 @@ pub struct OutputMatcher {
     pub anchor_bottom: bool,
     pub offset: i64,
     pub length: usize,
+}
+
+pub(crate) enum ExtensionLines {
+    Ready(Vec<String>),
+    All(CommandLines),
+}
+
+/// A zero-length top matcher keeps every logical line. Keep the range in the
+/// command's coordinates so scrollback changes between reads move it with D.
+pub(crate) struct CommandLines {
+    next: i64,
+    end: i64,
+    resize_generation: u64,
+    line_start: i64,
+    line: String,
+}
+
+const WRAPPED_LINE_CELLS: usize = 4096;
+const MAX_ROWS_PER_READ: usize = 40;
+
+impl CommandLines {
+    pub(crate) fn done(&self) -> bool {
+        self.next >= self.end
+    }
+
+    /// Limit physical rows as well as cells. Even a single wrapped line can
+    /// span the entire buffer, with only its prefix included in the result.
+    pub(crate) fn read_batch(&mut self, instance: &TerminalInstance) -> Option<Vec<String>> {
+        if self.resize_generation != instance.term.resize_generation() || instance.term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        instance.quick_fix_end_row(Some(self.end))?;
+        let prefix = WRAPPED_LINE_CELLS / instance.term.columns().max(1);
+        let stop = self.end.min(self.next.saturating_add(prefix.clamp(1, MAX_ROWS_PER_READ) as i64));
+        let mut lines = Vec::new();
+        while self.next < stop {
+            let row = instance.command_row(Some(self.next))?;
+            if self.next - self.line_start <= prefix as i64 {
+                self.line.push_str(&instance.row_text(row));
+            }
+            self.next += 1;
+            if self.done() || !instance.row_is_continuation(row + 1) {
+                lines.push(std::mem::take(&mut self.line));
+                self.line_start = self.next;
+            }
+        }
+        Some(lines)
+    }
 }
 
 /// `ITerminalOutputMatch`: the match's groups (0 is the whole match), its named groups and the lines read.
@@ -163,6 +211,14 @@ fn git_create_pr(_: &str, output: &OutputMatch) -> Vec<Fix> {
 }
 
 impl TerminalInstance {
+    /// A height change can leave D beyond the last retained row even though its
+    /// logical marker is still above the disposal floor.
+    pub(crate) fn quick_fix_end_row(&self, marker: Option<i64>) -> Option<i64> {
+        let row = self.command_row(marker)?;
+        let count = self.term.history_size() + self.term.screen_lines();
+        (0..count as i64).contains(&row).then_some(row)
+    }
+
     /// The builtin fixes for a finished command, in registration order.
     pub fn builtin_quick_fixes(&self, command: &FinishedCommand) -> Vec<QuickFix> {
         let mut fixes = Vec::new();
@@ -192,25 +248,42 @@ impl TerminalInstance {
         OutputMatch::from_captures(&matcher.line_matcher, &text, lines)
     }
 
-    /// commandDetectionCapability.ts `getLinesForCommand`: a bottom anchor pops the
-    /// last line over the limit, a top anchor shifts the first at the limit. Read
-    /// directly from the end that survives, even when the command filled history.
-    pub fn lines_for_command(&self, command: &FinishedCommand, matcher: &OutputMatcher) -> Option<Vec<String>> {
-        // A top anchor with length 0 read every line in the range before this port
-        // counted the limit up front; the schema permits zero, so keep that.
+    /// commandDetectionCapability.ts `getLinesForCommand` pops the bottom line
+    /// above the limit, but shifts the top one on equality after a push. Zero
+    /// can never be equal there, so read the whole retained range in batches.
+    pub(crate) fn begin_lines_for_command(&self, command: &FinishedCommand, matcher: &OutputMatcher) -> Option<ExtensionLines> {
         let limit = match (matcher.anchor_bottom, matcher.length) {
             (true, length) => length,
-            (false, 0) => usize::MAX,
+            (false, 0) => {
+                let next = command.executed_line?.max(self.command_floor).saturating_add(matcher.offset.max(0));
+                let end = command.end_line?;
+                self.quick_fix_end_row(Some(end))?;
+                return Some(ExtensionLines::All(CommandLines { next, end, resize_generation: self.term.resize_generation(), line_start: next, line: String::new() }));
+            }
             (false, length) => length - 1,
         };
-        self.output_lines(command, matcher, !matcher.anchor_bottom, limit)
+        self.output_lines(command, matcher, !matcher.anchor_bottom, limit).map(ExtensionLines::Ready)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lines_for_command(&self, command: &FinishedCommand, matcher: &OutputMatcher) -> Option<Vec<String>> {
+        match self.begin_lines_for_command(command, matcher)? {
+            ExtensionLines::Ready(lines) => Some(lines),
+            ExtensionLines::All(mut reader) => {
+                let mut lines = Vec::new();
+                while !reader.done() {
+                    lines.extend(reader.read_batch(self)?);
+                }
+                Some(lines)
+            }
+        }
     }
 
     /// Both matchers require C and a live D. If C fell off the top, begin at the
     /// first retained row, excluding rows later exposed by a larger history limit.
     fn output_lines(&self, command: &FinishedCommand, matcher: &OutputMatcher, from_bottom: bool, limit: usize) -> Option<Vec<String>> {
         let mut first = command.executed_line?.max(self.command_floor) - self.command_origin;
-        let mut last = self.command_row(command.end_line)?;
+        let mut last = self.quick_fix_end_row(command.end_line)?;
         if matcher.anchor_bottom {
             last = last.saturating_sub(matcher.offset.max(0));
             if first <= last && first > self.command_floor - self.command_origin && self.row_is_continuation(first) {
@@ -258,7 +331,7 @@ impl TerminalInstance {
     fn joined_rows(&self, start: i64, end: i64) -> String {
         // terminalCommand.ts and commandDetectionCapability.ts cap the joined text, even when
         // a single wrapped line spans all of scrollback. Both endpoints are included.
-        let end = end.min(start + (4096 / self.term.columns().max(1)) as i64);
+        let end = end.min(start + (WRAPPED_LINE_CELLS / self.term.columns().max(1)) as i64);
         (start..=end).map(|line| self.row_text(line)).collect()
     }
 }
@@ -299,16 +372,6 @@ mod tests {
         assert_eq!(lines, ["x".repeat(80 * (1 + 4096 / 80))]);
         let outside = OutputMatcher { offset: i64::MAX, ..matcher };
         assert!(instance.lines_for_command(command, &outside).unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_top_anchored_zero_length_matcher_reads_every_output_line() {
-        let instance = run("one\ntwo\nthree\n", 1, "npm run x");
-        let matcher = OutputMatcher { line_matcher: Regex::new("two").unwrap(), anchor_bottom: false, offset: 0, length: 0 };
-        let lines = instance.lines_for_command(&instance.commands[0], &matcher).unwrap();
-        assert!(lines.iter().any(|line| matcher.line_matcher.is_match(line)), "{lines:?}");
-        let bottom = OutputMatcher { anchor_bottom: true, ..matcher };
-        assert!(instance.lines_for_command(&instance.commands[0], &bottom).unwrap().is_empty());
     }
 
     #[test]
@@ -371,6 +434,81 @@ mod tests {
         let instance = run("one\ntwo\nthree\n", 1, "npm run x");
         let matcher = OutputMatcher { line_matcher: Regex::new("x").unwrap(), anchor_bottom: true, offset: 1, length: 2 };
         assert_eq!(instance.lines_for_command(instance.commands.last().unwrap(), &matcher).unwrap(), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_top_anchored_zero_length_matcher_reads_every_output_line() {
+        let instance = run("one\ntwo\nthree\n", 1, "npm run x");
+        let matcher = OutputMatcher { line_matcher: Regex::new("two").unwrap(), anchor_bottom: false, offset: 0, length: 0 };
+        let lines = instance.lines_for_command(&instance.commands[0], &matcher).unwrap();
+        assert_eq!(lines, ["one", "two", "three"]);
+        assert!(lines.iter().any(|line| matcher.line_matcher.is_match(line)));
+        let bottom = OutputMatcher { anchor_bottom: true, ..matcher };
+        assert!(instance.lines_for_command(&instance.commands[0], &bottom).unwrap().is_empty());
+    }
+
+    #[test]
+    fn zero_length_top_matchers_keep_all_retained_lines_after_the_offset() {
+        let output = (0..135).map(|i| format!("{i}\n")).collect::<String>();
+        let instance = run(&output, 1, "npm run x");
+        let command = &instance.commands[0];
+        assert_eq!(instance.command_row(command.executed_line), None);
+        let top = OutputMatcher { line_matcher: Regex::new(r"^27\n28\n").unwrap(), anchor_bottom: false, offset: 1, length: 0 };
+        let lines = instance.lines_for_command(command, &top).unwrap();
+        assert_eq!(lines, (27..135).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert!(top.line_matcher.is_match(&lines.join("\n")));
+        let bottom = OutputMatcher { anchor_bottom: true, ..top.clone() };
+        assert!(instance.lines_for_command(command, &bottom).unwrap().is_empty());
+        assert!(instance.lines_for_command(command, &OutputMatcher { length: 1, ..top }).unwrap().is_empty());
+        assert_eq!(instance.lines_for_command(command, &OutputMatcher { length: 1, ..bottom }).unwrap(), ["26"]);
+    }
+
+    #[test]
+    fn zero_length_top_matchers_yield_inside_a_long_wrap_and_keep_its_prefix_once() {
+        let instance = run(&format!("skip\n{}\nafter\n", "w".repeat(80 * 60)), 1, "npm run x");
+        let matcher = OutputMatcher { line_matcher: Regex::new("after").unwrap(), anchor_bottom: false, offset: 1, length: 0 };
+        let Some(ExtensionLines::All(mut reader)) = instance.begin_lines_for_command(&instance.commands[0], &matcher) else { panic!("expected incremental output") };
+        let start = reader.next;
+        assert!(reader.read_batch(&instance).unwrap().is_empty());
+        assert_eq!(reader.next - start, 40);
+        assert!(!reader.done());
+        assert_eq!(reader.read_batch(&instance).unwrap(), ["w".repeat(80 * (1 + 4096 / 80)), "after".to_owned()]);
+        assert!(reader.done());
+    }
+
+    #[test]
+    fn zero_length_reads_follow_moved_rows_and_stop_if_unread_output_disappears() {
+        let output = (0..100).map(|i| format!("{i}\n")).collect::<String>();
+        let mut instance = run(&output, 1, "npm run x");
+        let matcher = OutputMatcher { line_matcher: Regex::new("x").unwrap(), anchor_bottom: false, offset: 0, length: 0 };
+        let Some(ExtensionLines::All(mut reader)) = instance.begin_lines_for_command(&instance.commands[0], &matcher) else { panic!("expected incremental output") };
+        assert_eq!(reader.read_batch(&instance).unwrap(), (0..40).map(|i| i.to_string()).collect::<Vec<_>>());
+        instance.configure(Config { scrolling_history: 80, ..Config::default() });
+        assert_eq!(reader.read_batch(&instance).unwrap(), (40..80).map(|i| i.to_string()).collect::<Vec<_>>());
+        instance.configure(Config { scrolling_history: 0, ..Config::default() });
+        assert!(reader.read_batch(&instance).is_none());
+    }
+
+    #[test]
+    fn a_height_change_cancels_the_read_and_rejects_a_finish_past_the_buffer() {
+        let output = (0..135).map(|i| format!("{i}\n")).collect::<String>();
+        let mut instance = run(&output, 1, "npm run x");
+        let matcher = OutputMatcher { line_matcher: Regex::new(r"\d+").unwrap(), anchor_bottom: false, offset: 1, length: 0 };
+        let Some(ExtensionLines::All(mut reader)) = instance.begin_lines_for_command(&instance.commands[0], &matcher) else { panic!("expected incremental output") };
+        assert_eq!(reader.read_batch(&instance).unwrap().len(), 40);
+        assert!(instance.resize(80, 5));
+        let command = &instance.commands[0];
+        assert_eq!(instance.command_row(command.end_line), Some(109));
+        assert_eq!(instance.term.history_size() + instance.term.screen_lines(), 105);
+        assert!(reader.read_batch(&instance).is_none());
+        assert!(instance.begin_lines_for_command(command, &matcher).is_none());
+        let bounded = OutputMatcher { anchor_bottom: true, length: 10, ..matcher };
+        assert!(instance.lines_for_command(command, &bounded).is_none());
+        assert!(instance.output_match(command, &bounded).is_none());
+
+        assert!(instance.resize(80, 10));
+        assert!(instance.begin_lines_for_command(&instance.commands[0], &bounded).is_some());
+        assert!(reader.read_batch(&instance).is_none(), "a second resize cannot restore the first batch's layout");
     }
 
     #[test]
