@@ -987,6 +987,32 @@ fn resizing_and_changing_history_in_vim_keeps_decorations_on_the_prompt_across_s
 }
 
 #[test]
+fn growing_both_dimensions_in_vim_keeps_the_decoration_on_the_prompt() {
+    // Limit a retained page without rewrapping any of the test lines. Only
+    // growth of the normal screen should move the prompt in the visible buffer.
+    for width in [20, 21, 19] {
+        let colors = dark_colors();
+        let mut instance = small_scrollback_terminal();
+        instance.process(&b"\r\n".repeat(8), &colors);
+        instance.process(COMMAND_START, &colors);
+        instance.process(COMMAND_END, &colors);
+        instance.process(b"last", &colors);
+        instance.configure(Config { scrolling_history: 4, ..Config::default() });
+        assert_eq!(instance.decorated_commands(), [(Some(0), 6, Some(0))]);
+        assert_eq!(instance.row_text(6), "$ run");
+
+        instance.process(b"\x1b[?1049h", &colors);
+        assert!(instance.resize(width, 8));
+        instance.process(b"\x1b[?1049l", &colors);
+        let prompt = instance.term.history_size() as i64 + 6;
+        assert_eq!(instance.row_text(prompt), "$ run", "width {width}");
+        assert_eq!(instance.decorated_commands(), [(Some(0), prompt, Some(0))], "width {width}");
+        assert_eq!(instance.command_row(instance.commands[0].end_line), Some(prompt + 1));
+        assert_eq!(instance.row_text(prompt + 1), "last");
+    }
+}
+
+#[test]
 fn raising_scrollback_in_vim_rebases_normal_commands_and_navigation_once() {
     let colors = dark_colors();
     let mut instance = small_scrollback_terminal();

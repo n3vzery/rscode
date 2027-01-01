@@ -846,7 +846,9 @@ impl Term {
     pub fn resize(&mut self, cols: u16, rows: u16) -> HistoryChange {
         self.selection = None;
         let size = self.handler().size;
-        let growing = cols == size.columns && rows > size.rows;
+        // The pin follows the normal screen through column reflow as well.
+        // Measure the rows actually exposed, even when both dimensions change.
+        let growing = rows > size.rows;
         self.raw.resize(cols.max(1), rows.max(1), size.cell_width, size.cell_height).unwrap();
         if size.columns != cols || size.rows != rows {
             self.resize_generation = self.resize_generation.wrapping_add(1);
