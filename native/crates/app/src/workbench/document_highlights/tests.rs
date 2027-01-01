@@ -602,6 +602,7 @@ fn a_reply_for_the_previous_peek_file_writes_nothing_into_the_new_one(cx: &mut T
         let key = Some((peek.model_id, peek.text_model().version_id, peek.selection().head));
         workbench.editors.drawn = Some(peek.model_id);
         workbench.document_highlights.key = key;
+        workbench.document_highlights.model = Some(previous.clone());
         workbench.document_highlights._request = Some(cx.spawn(async move |_, _| {}));
         workbench.document_highlights_answered(key, previous.clone(), Some(vec![json!({ "range": range(1, 1, 4), "kind": 2 }), json!({ "range": range(3, 1, 4), "kind": 1 })]), cx);
         let peek = workbench.editors.peek_editor(crate::editor::PeekOwner::References).unwrap();
