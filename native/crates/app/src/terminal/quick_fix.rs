@@ -196,7 +196,13 @@ impl TerminalInstance {
     /// last line over the limit, a top anchor shifts the first at the limit. Read
     /// directly from the end that survives, even when the command filled history.
     pub fn lines_for_command(&self, command: &FinishedCommand, matcher: &OutputMatcher) -> Option<Vec<String>> {
-        let limit = if matcher.anchor_bottom { matcher.length } else { matcher.length.saturating_sub(1) };
+        // A top anchor with length 0 read every line in the range before this port
+        // counted the limit up front; the schema permits zero, so keep that.
+        let limit = match (matcher.anchor_bottom, matcher.length) {
+            (true, length) => length,
+            (false, 0) => usize::MAX,
+            (false, length) => length - 1,
+        };
         self.output_lines(command, matcher, !matcher.anchor_bottom, limit)
     }
 
@@ -293,6 +299,16 @@ mod tests {
         assert_eq!(lines, ["x".repeat(80 * (1 + 4096 / 80))]);
         let outside = OutputMatcher { offset: i64::MAX, ..matcher };
         assert!(instance.lines_for_command(command, &outside).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_top_anchored_zero_length_matcher_reads_every_output_line() {
+        let instance = run("one\ntwo\nthree\n", 1, "npm run x");
+        let matcher = OutputMatcher { line_matcher: Regex::new("two").unwrap(), anchor_bottom: false, offset: 0, length: 0 };
+        let lines = instance.lines_for_command(&instance.commands[0], &matcher).unwrap();
+        assert!(lines.iter().any(|line| matcher.line_matcher.is_match(line)), "{lines:?}");
+        let bottom = OutputMatcher { anchor_bottom: true, ..matcher };
+        assert!(instance.lines_for_command(&instance.commands[0], &bottom).unwrap().is_empty());
     }
 
     #[test]

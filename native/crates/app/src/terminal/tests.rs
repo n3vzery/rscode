@@ -819,6 +819,26 @@ fn raising_the_limit_moves_decorations_and_sticky_scroll_below_newly_visible_his
 }
 
 #[test]
+fn raising_the_limit_on_the_alternate_screen_moves_decorations_on_return() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(&b"\r\n".repeat(15), &colors);
+    instance.process(COMMAND_START, &colors);
+    instance.process(b"one\r\ntwo\r\nthree\r\n", &colors);
+    instance.process(COMMAND_END, &colors);
+    assert_eq!(instance.decorated_commands(), [(Some(0), 5, Some(0))]);
+
+    instance.process(b"\x1b[?1049h", &colors);
+    instance.configure(Config { scrolling_history: 12, ..Config::default() });
+    instance.process(b"\x1b[?1049l", &colors);
+    assert_eq!(instance.term.history_size(), 12);
+    assert_eq!(instance.decorated_commands(), [(Some(0), 11, Some(0))]);
+    let sticky = instance.sticky_scroll(3, &[]).unwrap();
+    assert_eq!(sticky.start, 11);
+    assert_eq!(instance.row_text(sticky.start), "$ run");
+}
+
+#[test]
 fn restoring_hidden_scrollback_moves_live_markers_without_reviving_a_disposed_prompt() {
     let colors = dark_colors();
     let mut instance = small_scrollback_terminal();

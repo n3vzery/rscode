@@ -105,6 +105,18 @@ fn eviction_counts_rows_across_page_pruning_wrapping_and_the_alternate_screen() 
 }
 
 #[test]
+fn shrinking_the_height_on_the_alternate_screen_trims_blank_normal_rows() {
+    let mut term = Term::new(20, 6, Config { scrolling_history: 100, ..Config::default() });
+    term.advance(b"prompt\r\n");
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049h"), 0);
+    term.resize(20, 3);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 0, "no normal row was evicted");
+    assert_eq!(term.history_size(), 0);
+    assert_eq!(text(&term, 0), "prompt");
+    assert_eq!(term.cursor().point.line, Line(1));
+}
+
+#[test]
 fn queries_get_xterm_js_replies() {
     let mut term = term(80, 24);
     term.set_cell_size(8, 16);

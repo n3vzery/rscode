@@ -625,14 +625,24 @@ impl Term {
 
     /// Parse output and count how many of the old normal-buffer rows fell off the top.
     /// Neither the capped history length nor Ghostty's page-sized pruning gives this
-    /// distance. Follow the old bottom row until the normal screen is active again.
+    /// distance. Follow an old row until the normal screen is active again. A tracked
+    /// blank bottom row would pin it through a height shrink on the alternate screen,
+    /// pushing the prompt into scrollback instead of trimming blank rows, so a chunk
+    /// that can enter the alternate screen anchors the last row with content, or the
+    /// cursor's row when that is lower: trimming stops at either anyway.
     pub fn advance_with_eviction(&mut self, bytes: &[u8]) -> usize {
         let anchor = self.normal_anchor.take().or_else(|| {
             if self.active_screen() == Screen::Alternate {
                 return None;
             }
-            let bottom = self.bottommost_line();
-            Some((self.history_size() + bottom.0 as usize, self.track(Point::new(bottom, Column(0)))))
+            let line = if bytes.windows(2).any(|pair| pair == b"[?") {
+                let rows = self.viewport_rows();
+                let content = rows.iter().rposition(|row| row.iter().any(|cell| cell.c != ' ' || !cell.zerowidth.is_empty() || cell.bg != Color::Background));
+                Line(content.map_or(0, |row| row as i32).max(self.cursor().point.line.0))
+            } else {
+                self.bottommost_line()
+            };
+            Some((self.history_size() + line.0 as usize, self.track(Point::new(line, Column(0)))))
         });
         self.advance(bytes);
         if self.active_screen() == Screen::Alternate {
