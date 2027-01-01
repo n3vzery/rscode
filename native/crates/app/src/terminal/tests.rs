@@ -994,7 +994,9 @@ fn growing_scrollback_after_page_pruning_in_vim_keeps_the_prompt_on_its_text() {
     let colors = dark_colors();
     let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
     let mut instance = TerminalInstance::new(1, launch, 80, 6, Config::default()).0;
-    instance.process(&b"\r\n".repeat(10_005), &colors);
+    // Five rows fill the six-line viewport. The command contributes the last
+    // newline to reach the limit without pruning a page before the switch.
+    instance.process(&b"\r\n".repeat(10_004), &colors);
     instance.process(COMMAND_START, &colors);
     instance.process(COMMAND_END, &colors);
     assert_eq!(instance.term.history_size(), 10_000);
