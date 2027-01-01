@@ -692,8 +692,16 @@ impl Workbench {
             return;
         }
         let editor = self.editors.active().expect("checked above");
-        // No textual word at the cursor: the query is cleared (`_stopAll`).
-        if editor.highlights.is_empty() {
+        // A split taking over may still show the other cursor's word or its empty answer.
+        let id = editor.model_id;
+        let takeover = !model_changed && self.document_highlights.shared.as_ref().is_some_and(|(source, version, off, _, targets)| {
+            *source != id && !*off && *version == editor.text_model().version_id && targets.contains(&(id, editor.highlights_generation))
+        });
+        let no_word = if takeover { editor.highlight_word().is_none() } else { editor.highlights.is_empty() };
+        if no_word {
+            if takeover {
+                self.editors.active_mut().expect("checked above").clear_highlights();
+            }
             self.document_highlights.ranges.clear();
             self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
             self.document_highlights._request = None;
@@ -715,6 +723,9 @@ impl Workbench {
             let published = self.document_highlights.published.take();
             let textual = std::mem::take(&mut self.document_highlights.textual);
             self.document_highlights = DocumentHighlights { off, shared, model, published, textual, ..DocumentHighlights::default() };
+            if takeover {
+                self.refresh_highlights_in_background(id, cx);
+            }
             return;
         };
         let editor = self.editors.active_mut().expect("checked above");
@@ -724,7 +735,6 @@ impl Workbench {
         let model = std::rc::Rc::downgrade(&editor.model);
         // A split can still display another cursor's marks. Start its own scan on a cache miss,
         // leaving the fallback in the cache until a provider actually declines.
-        let id = editor.model_id;
         let needs_scan = editor.cached_word_query().is_none();
         editor.clear_highlights();
         if needs_scan {

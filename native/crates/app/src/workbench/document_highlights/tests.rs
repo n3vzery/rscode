@@ -825,6 +825,31 @@ fn a_scan_landing_after_an_empty_answer_restores_nothing(cx: &mut TestAppContext
     });
 }
 
+#[gpui::test]
+fn a_split_taking_over_without_a_provider_refreshes_its_own_word(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver, _) = open(cx, "highlights-local-takeover", "foo\nbar foo\n\nfoo\n");
+    run(&workbench, cx, "workbench.action.splitEditorRight");
+    for line in [1, 2] {
+        run(&workbench, cx, "cursorDown");
+        assert_eq!(highlights(&workbench, cx), if line == 1 { vec![(1, 0..3)] } else { Vec::new() });
+        for switch_to_foo in [true, false] {
+            workbench.update(cx, |workbench, cx| {
+                let group = workbench.editors.other_groups[0].id;
+                workbench.activate_group(group);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            if switch_to_foo {
+                workbench.read_with(cx, |workbench, _| {
+                    for editor in workbench.editors.all_tabs() {
+                        assert_eq!(editor.highlights, [(0, 0..3), (1, 4..7), (3, 0..3)]);
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// A split taking over without a cursor move shows the previous active editor's published marks;
 /// when every provider declines its query, its own textual occurrences come back, not the borrowed
 /// marks.
