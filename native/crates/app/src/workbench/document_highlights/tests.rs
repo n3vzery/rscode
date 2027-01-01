@@ -224,6 +224,33 @@ fn turning_highlights_off_between_snapshots_cancels_the_remaining_scan(cx: &mut 
 }
 
 #[gpui::test]
+fn concurrent_highlight_scans_keep_only_their_own_live_split(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver, _) = open(cx, "highlights-prune-splits", "foo\nbar foo\nfoo\n");
+    run(&workbench, cx, "workbench.action.splitEditorRight");
+    workbench.update(cx, |workbench, cx| {
+        let active = workbench.editors.active().unwrap().model_id;
+        let other = workbench.editors.other_groups[0].editors[0].model_id;
+        for id in [active, other] {
+            let editor = workbench.highlights_editor_mut(id).unwrap();
+            editor.occurrences_highlight_off = true;
+            editor.set_selections(vec![Selection::caret(Position::new(1, 0))]);
+            editor.occurrences_highlight_off = false;
+            workbench.refresh_highlights_in_background(id, cx);
+        }
+        for _ in 0..2 {
+            workbench.prune_textual_scans();
+            assert_eq!(workbench.document_highlights.textual.len(), 2);
+        }
+        // Both editors hold the same model. Closing one still cancels only its own task.
+        workbench.editors.close(0);
+        workbench.prune_textual_scans();
+        let scans = &workbench.document_highlights.textual;
+        assert!(!scans.contains_key(&active));
+        assert!(scans.contains_key(&other));
+    });
+}
+
+#[gpui::test]
 fn an_edit_between_snapshots_cancels_a_scan_even_when_the_word_stays_the_same(cx: &mut TestAppContext) {
     let text = format!("\nfoo\n{}foo", "\n".repeat(SCAN_LINES));
     let (workbench, cx, _receiver, _) = open(cx, "highlights-edit-snapshot", &text);

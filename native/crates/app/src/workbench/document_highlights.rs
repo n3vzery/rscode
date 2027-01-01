@@ -3,6 +3,7 @@
 //! textual provider (textualHighlightProvider.ts) is the editor's own `refresh_highlights`, the last in score order.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Weak;
@@ -137,11 +138,17 @@ pub(super) struct DocumentHighlights {
     /// word query may never have run (the file opened while `off`), and scanning each whole
     /// document synchronously in render would stall the UI on large files. A newer scan of the
     /// same editor replaces (and cancels) the older one.
-    textual: Vec<(u32, Weak<RefCell<TextModel>>, Task<()>)>,
+    textual: HashMap<u32, PendingScan>,
     /// The answer for the stored key. A declined request uses the text scan, even if it is
     /// still running. A provided list owns the display even when empty.
     provider_answer: ProviderAnswer,
     _request: Option<Task<()>>,
+}
+
+struct PendingScan {
+    model: Weak<RefCell<TextModel>>,
+    task: Task<()>,
+    seen: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -363,8 +370,8 @@ impl Workbench {
             .filter(|editor| self.editor_option(editor, &OCCURRENCES_HIGHLIGHT) == "off")
             .map(|editor| editor.model_id)
             .collect();
-        self.document_highlights.textual.retain(|(id, _, _)| !values.contains(id));
         for id in values {
+            self.document_highlights.textual.remove(&id);
             let editor = match self.editors.code_editor_mut(id) {
                 Some(editor) => Some(editor),
                 None => self.editors.other_groups.iter_mut().flat_map(|group| &mut group.editors).find(|editor| editor.model_id == id),
@@ -384,7 +391,7 @@ impl Workbench {
         // A textual scan still running for the blurred editor is dropped with the display: landing
         // after the blur it would restore the highlights the blur cleared, with no focus return.
         if let Some(active) = self.editors.active().map(|editor| editor.model_id) {
-            self.document_highlights.textual.retain(|(id, _, _)| *id != active);
+            self.document_highlights.textual.remove(&active);
         }
         self.document_highlights.key = None;
         self.document_highlights.ranges.clear();
@@ -559,7 +566,7 @@ impl Workbench {
     /// chunk, then waits for the worker to return its buffer before taking another. Dropping
     /// the task cancels the rest of the scan, including any pending publication.
     fn refresh_highlights_in_background(&mut self, id: u32, cx: &mut Context<Self>) {
-        self.document_highlights.textual.retain(|(editor, _, _)| *editor != id);
+        self.document_highlights.textual.remove(&id);
         let Some(editor) = self.highlights_editor_mut(id) else { return };
         let Some((version, word)) = editor.refresh_highlights_pending() else { return };
         let mut selection = editor.selection();
@@ -601,18 +608,33 @@ impl Workbench {
             let result = scan.occurrences;
             let _ = workbench.update(cx, |workbench, cx| workbench.textual_highlights_scanned(id, model, version, result.word, result.found, cx));
         });
-        self.document_highlights.textual.push((id, entry_model, task));
+        self.document_highlights.textual.insert(id, PendingScan { model: entry_model, task, seen: false });
     }
 
     /// Drops the textual scan entries of editors that closed (or whose id now names another
     /// model) and of scans that already landed: a closed editor's entry would otherwise retain
     /// its snapshot task for good, and a later editor reusing the id must not inherit it.
     fn prune_textual_scans(&mut self) {
-        if self.document_highlights.textual.is_empty() {
+        let scans = &mut self.document_highlights.textual;
+        let mut remaining = scans.len();
+        if remaining == 0 {
             return;
         }
-        let live: Vec<(u32, *const RefCell<TextModel>)> = self.editors.code_editors().chain(self.editors.other_groups.iter().flat_map(|group| &group.editors)).map(|editor| (editor.model_id, std::rc::Rc::as_ptr(&editor.model))).collect();
-        self.document_highlights.textual.retain(|(id, model, task)| !task.is_ready() && model.upgrade().is_some_and(|model| live.contains(&(*id, std::rc::Rc::as_ptr(&model)))));
+        // This runs every frame while a scan is pending. Mark the matching entries
+        // in place and stop as soon as every task has found its editor. Reusing an
+        // editor id for a different model must still cancel the previous task.
+        for editor in self.editors.code_editors().chain(self.editors.other_groups.iter().flat_map(|group| &group.editors)) {
+            if let Some(scan) = scans.get_mut(&editor.model_id)
+                && !scan.seen && scan.model.as_ptr() == std::rc::Rc::as_ptr(&editor.model)
+            {
+                scan.seen = true;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        scans.retain(|_, scan| std::mem::take(&mut scan.seen) && !scan.task.is_ready());
     }
 
     fn textual_highlights_scanned(&mut self, id: u32, model: Weak<RefCell<TextModel>>, version: u32, word: String, found: Vec<(usize, Range<usize>)>, cx: &mut Context<Self>) {
@@ -629,7 +651,9 @@ impl Workbench {
             editor.apply_word_query(version, word, found);
         }
         // A stale callback must not remove the replacement scan for an editor that changed files.
-        self.document_highlights.textual.retain(|(editor, scanned, _)| *editor != id || !scanned.ptr_eq(&model));
+        if self.document_highlights.textual.get(&id).is_some_and(|scan| scan.model.ptr_eq(&model)) {
+            self.document_highlights.textual.remove(&id);
+        }
         if provider_owns {
             return;
         }
@@ -883,7 +907,7 @@ impl Workbench {
             }
         } else {
             // A word on every line of a long file gives thousands of highlights: one map, not a scan per highlight.
-            let mut kinds = std::collections::HashMap::new();
+            let mut kinds = HashMap::new();
             for (line, range, kind) in ranges {
                 kinds.entry((*line, range)).or_insert(*kind);
             }
