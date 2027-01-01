@@ -130,8 +130,8 @@ pub(super) struct DocumentHighlights {
     /// independently of whether a provider query is still running: a settled result clears the
     /// request handle, so without this a switch to another model would skip the old recipients and
     /// an inactive split would keep the previous active cursor's marks for good. Cleared when the
-    /// share writes the empty list, when the setting suppresses every editor, and when the old
-    /// recipients are reconciled.
+    /// share suppresses the model or the old recipients are reconciled. A provider returning
+    /// an empty list still replaces the other cursors' textual occurrences.
     published: Option<Weak<RefCell<TextModel>>>,
     /// Uncached textual scans running off the render path, by editor: re-enabling the setting, the
     /// inactive sweep, a language change and reconciling an abandoned model refresh editors whose
@@ -160,6 +160,16 @@ enum ProviderAnswer {
 }
 
 impl DocumentHighlights {
+    /// Keep the model and its publication until the next share or model switch
+    /// reconciles the splits. The focus return generation also outlives a query.
+    fn retire_query(&mut self) {
+        self.key = None;
+        self.ranges.clear();
+        self.provider_answer = ProviderAnswer::Unanswered;
+        self._request = None;
+        self.has_query = false;
+    }
+
     /// A scan or a focus event can precede the render that notices a new model or active split.
     /// A peek editor keeps its id across models, and splits share a model but have separate cursors.
     fn matches_query(&self, editor: &OpenEditor) -> bool {
@@ -308,12 +318,8 @@ impl Workbench {
             let was_off = std::mem::replace(&mut editor.occurrences_highlight_off, off);
             if off {
                 editor.clear_highlights();
-                self.document_highlights.key = None;
-                self.document_highlights.ranges.clear();
-                self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
-                self.document_highlights._request = None;
+                self.document_highlights.retire_query();
                 self.share_highlights_with_model_editors();
-                self.document_highlights.has_query = false;
                 return;
             }
             if was_off {
@@ -357,12 +363,11 @@ impl Workbench {
     pub(super) fn occurrences_highlight_setting_changed(&mut self) {
         self.document_highlights.off = None;
         self.document_highlights.off_sweep = true;
-        self.document_highlights.shared = None;
         self.document_highlights.returned = None;
         // The publication record stays: a settled declined query shared its textual fallback into
         // the other editors with the request handle and the provider ranges both empty, so dropping
-        // the record here would skip their reconcile on the next model switch. It is cleared when
-        // the share writes the empty list or the recipients are reconciled.
+        // the record here would skip their reconcile on the next model switch. Keep the
+        // source and target generations too if the setting leaves this model enabled.
         let values: Vec<u32> = self
             .editors
             .code_editors()
@@ -377,6 +382,13 @@ impl Workbench {
                 None => self.editors.other_groups.iter_mut().flat_map(|group| &mut group.editors).find(|editor| editor.model_id == id),
             };
             if let Some(editor) = editor {
+                // Both changes can arrive before the next render. A cached word must
+                // ask again even if the previous provider answered with an empty list.
+                // A language override for a different file leaves the live query alone.
+                if self.document_highlights.model.as_ref().is_some_and(|model| model.as_ptr() == std::rc::Rc::as_ptr(&editor.model)) {
+                    self.document_highlights.retire_query();
+                    self.document_highlights.shared = None;
+                }
                 editor.occurrences_highlight_off = true;
                 editor.clear_highlights();
             }
@@ -393,11 +405,7 @@ impl Workbench {
         if let Some(active) = self.editors.active().map(|editor| editor.model_id) {
             self.document_highlights.textual.remove(&active);
         }
-        self.document_highlights.key = None;
-        self.document_highlights.ranges.clear();
-        self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
-        self.document_highlights._request = None;
-        self.document_highlights.has_query = false;
+        self.document_highlights.retire_query();
         self.document_highlights.shared = None;
         self.document_highlights.returned = None;
     }
@@ -717,7 +725,7 @@ impl Workbench {
         if !targets.is_empty() {
             // The recipients now draw the active editor's occurrences (or nothing): switching to
             // another model must retire that publication, settled query or not.
-            self.document_highlights.published = (!highlights.is_empty()).then(|| std::rc::Rc::downgrade(&model));
+            self.document_highlights.published = (!off).then(|| std::rc::Rc::downgrade(&model));
         }
         self.document_highlights.shared = Some((key.0, key.1, key.2, key.3, shared));
     }
@@ -854,18 +862,15 @@ impl Workbench {
             return;
         }
         let Some(editor) = self.editors.active_mut().filter(|editor| self.document_highlights.matches_query(editor)) else { return };
-        self.document_highlights._request = None;
         if editor.occurrences_highlight_off {
             // `editor.occurrencesHighlight` turned `off` while the query ran: the setting handler already
             // suppressed every editor, and neither answer path writes marks the next render would only
             // clear again, which word highlight navigation could reach first. The query is retired, so
             // turning it back on asks again instead of reusing this answer's key.
-            self.document_highlights.key = None;
-            self.document_highlights.ranges.clear();
-            self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
-            self.document_highlights.has_query = false;
+            self.document_highlights.retire_query();
             return;
         }
+        self.document_highlights._request = None;
         let Some(highlights) = highlights else {
             self.document_highlights.provider_answer = ProviderAnswer::Declined;
             // The scan may have filled the cache while the provider was pending. A scan still

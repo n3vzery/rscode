@@ -416,17 +416,22 @@ fn abandoning_a_pending_query_reconciles_the_inactive_split(cx: &mut TestAppCont
 /// publication itself or the split keeps the previous active cursor's marks for good.
 #[gpui::test]
 fn switching_after_a_settled_answer_reconciles_the_inactive_split(cx: &mut TestAppContext) {
-    let (workbench, cx, receiver, dir) = open(cx, "highlights-settled-switch", "foo\nbar foo\nfoo\n");
-    run(&workbench, cx, "workbench.action.splitEditorRight");
-    workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("plaintext")]));
-    run(&workbench, cx, "cursorDown");
-    answer(&receiver, "$provideDocumentHighlights", json!([{ "range": range(1, 1, 4), "kind": 2 }, { "range": range(3, 1, 4), "kind": 1 }]), cx);
-    let shown = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|editor| editor.highlights.len()).collect::<Vec<_>>());
-    assert_eq!(shown, [2, 2], "the settled answer is published into both groups: {shown:?}");
-    open_markdown(&workbench, cx, &dir);
-    assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 0..3)], "the new file highlights its word");
-    let split = workbench.read_with(cx, |workbench, _| workbench.editors.other_groups.iter().flat_map(|group| &group.editors).next().map(|editor| editor.highlights.clone()));
-    assert_eq!(split, Some(vec![(0, 0..3), (1, 4..7), (2, 0..3)]), "the split highlights its own word again, not the settled answer's marks");
+    for (name, reply, count) in [
+        ("highlights-settled-switch", json!([{ "range": range(1, 1, 4), "kind": 2 }, { "range": range(3, 1, 4), "kind": 1 }]), 2),
+        ("highlights-empty-switch", json!([]), 0),
+    ] {
+        let (workbench, cx, receiver, dir) = open(cx, name, "foo\nbar foo\nfoo\n");
+        run(&workbench, cx, "workbench.action.splitEditorRight");
+        workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("plaintext")]));
+        run(&workbench, cx, "cursorDown");
+        answer(&receiver, "$provideDocumentHighlights", reply, cx);
+        let shown = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|editor| editor.highlights.len()).collect::<Vec<_>>());
+        assert_eq!(shown, [count, count], "the settled answer is published into both groups: {shown:?}");
+        open_markdown(&workbench, cx, &dir);
+        assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 0..3)], "the new file highlights its word");
+        let split = workbench.read_with(cx, |workbench, _| workbench.editors.other_groups.iter().flat_map(|group| &group.editors).next().map(|editor| editor.highlights.clone()));
+        assert_eq!(split, Some(vec![(0, 0..3), (1, 4..7), (2, 0..3)]), "the split highlights its own word again, not the settled answer's marks");
+    }
 }
 
 /// Switching from a pending query to a file whose language block turns `editor.occurrencesHighlight`
@@ -482,36 +487,90 @@ fn a_reply_after_the_blur_does_not_publish_into_the_split(cx: &mut TestAppContex
     assert_eq!(shown, [[(1, 0..3)], [(1, 0..3)]], "the focus returning highlights the word in both groups");
 }
 
-/// Turning `editor.occurrencesHighlight` `off` while a provider query runs suppresses its late reply on
-/// both answer paths: neither the provider's marks nor the textual fallback are written before the next
-/// render, and the query is retired so turning it back on asks again.
+/// Keep the request live until the callback so both answers exercise the editor gate,
+/// independently of the earlier cancellation in the configuration listener.
 #[gpui::test]
 fn a_reply_after_turning_off_writes_no_marks(cx: &mut TestAppContext) {
-    let (workbench, cx, receiver, _) = open(cx, "highlights-off-reply", "foo\nbar foo\nfoo\n");
+    for (name, reply) in [
+        ("highlights-off-provided", Some(vec![json!({ "range": range(1, 1, 4), "kind": 2 }), json!({ "range": range(3, 1, 4), "kind": 1 })])),
+        ("highlights-off-declined", None),
+    ] {
+        let (workbench, cx, receiver, _) = open(cx, name, "foo\nbar foo\nfoo\n");
+        run(&workbench, cx, "workbench.action.splitEditorRight");
+        workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
+        run(&workbench, cx, "cursorDown");
+        let calls: Vec<_> = receiver.try_iter().filter(|message| message.method == "$provideDocumentHighlights").collect();
+        assert_eq!(calls.len(), 1);
+        workbench.update(cx, |workbench, cx| {
+            let editor = workbench.editors.active_mut().unwrap();
+            assert!(editor.cached_word_query().is_some());
+            editor.occurrences_highlight_off = true;
+            editor.clear_highlights();
+            let query = &workbench.document_highlights;
+            assert!(query._request.is_some() && query.matches_query(editor));
+            let model = query.model.clone().unwrap();
+            workbench.document_highlights_answered(query.key, model, reply, cx);
+            let query = &workbench.document_highlights;
+            assert!(query.key.is_none() && query._request.is_none() && !query.has_query);
+            assert!(matches!(query.provider_answer, ProviderAnswer::Unanswered));
+            assert!(query.ranges.is_empty());
+            assert!(workbench.editors.active().unwrap().highlights.is_empty());
+        });
+    }
+}
+
+/// A complete off/on cycle can reach the same cursor before a single render.
+#[gpui::test]
+fn disabling_and_reenabling_before_render_requeries_a_cached_word_in_both_splits(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "highlights-off-on-split", "foo\nbar foo\nfoo\n");
     run(&workbench, cx, "workbench.action.splitEditorRight");
     workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
     run(&workbench, cx, "cursorDown");
-    assert_eq!(receiver.try_iter().filter(|message| message.method == "$provideDocumentHighlights").count(), 1, "the move starts a provider query");
-    workbench.update(cx, |workbench, cx| {
-        let value = json!("off");
-        let before = workbench.model_creation_options();
-        let change = workbench.settings.lock().unwrap().update_value("editor.occurrencesHighlight", Some(&value), config::service::Target::User, None, &[]).unwrap();
-        workbench.configuration_changed(&change, before, cx);
-        // The reply the pending query was waiting for, delivered before any render clears it.
-        let key = workbench.document_highlights.key;
-        assert!(key.is_some(), "the query is still pending");
-        let model = workbench.document_highlights.model.clone().expect("the query recorded its model");
-        workbench.document_highlights_answered(key, model.clone(), Some(vec![json!({ "range": range(1, 1, 4), "kind": 2 }), json!({ "range": range(3, 1, 4), "kind": 1 })]), cx);
-        assert!(workbench.editors.active().unwrap().highlights.is_empty(), "the provider's marks are not written while off");
-        assert!(workbench.document_highlights.ranges.is_empty(), "no ranges are stored for the share while off");
-        assert!(workbench.document_highlights.key.is_none(), "the query is retired");
-        // A declined answer writes no textual fallback either.
-        workbench.document_highlights_answered(key, model, None, cx);
-        assert!(workbench.editors.active().unwrap().highlights.is_empty(), "the textual fallback is not written while off");
+    answer_each(&receiver, vec![json!([])], cx);
+    let shown = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.active().unwrap().cached_word_query().unwrap(), &[(1, 0..3)]);
+        workbench.editors.all_tabs().map(|editor| editor.highlights.clone()).collect::<Vec<_>>()
     });
+    let empty: Vec<Vec<(usize, Range<usize>)>> = vec![Vec::new(), Vec::new()];
+    assert_eq!(shown(cx), empty);
+    for answer in [json!([]), Value::Null] {
+        set_occurrences(&workbench, cx, "off");
+        workbench.read_with(cx, |workbench, _| {
+            let query = &workbench.document_highlights;
+            assert!(query.key.is_none() && query._request.is_none() && !query.has_query);
+            assert!(workbench.editors.all_tabs().all(|editor| editor.occurrences_highlight_off && editor.highlights.is_empty()));
+        });
+        set_occurrences(&workbench, cx, "singleFile");
+        cx.run_until_parked();
+        let declined = answer.is_null();
+        answer_each(&receiver, vec![answer], cx);
+        if declined {
+            assert_eq!(shown(cx), [vec![(1, 0..3)], vec![(1, 0..3)]]);
+        } else {
+            assert_eq!(shown(cx), empty);
+        }
+    }
+}
+
+#[gpui::test]
+fn a_disabled_provider_request_is_cancelled_immediately(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "highlights-off-waiting", "foo\nbar foo\nfoo\n");
+    run(&workbench, cx, "workbench.action.splitEditorRight");
+    workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
+    run(&workbench, cx, "cursorDown");
+    let calls: Vec<_> = receiver.try_iter().filter(|message| message.method == "$provideDocumentHighlights").collect();
+    assert_eq!(calls.len(), 1);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.document_highlights._request.is_some()));
+    set_occurrences(&workbench, cx, "off");
+    workbench.read_with(cx, |workbench, _| {
+        let query = &workbench.document_highlights;
+        assert!(query.key.is_none() && query._request.is_none() && !query.has_query);
+    });
+    let _ = calls.into_iter().next().unwrap().reply.unwrap().send(Ok(json!([{ "range": range(1, 1, 4) }])));
     cx.run_until_parked();
-    let shown = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|editor| editor.highlights.len()).collect::<Vec<_>>());
-    assert_eq!(shown, [0, 0], "no group shows marks while off: {shown:?}");
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.editors.all_tabs().all(|editor| editor.highlights.is_empty()));
+    });
 }
 
 /// Closing a quick input reports the focus return twice: the focus listener starts the provider query
@@ -1055,6 +1114,23 @@ fn a_split_scan_before_the_takeover_render_ignores_the_previous_empty_answer(cx:
         let (id, version, model) = (editor.model_id, editor.text_model().version_id, std::rc::Rc::downgrade(&editor.model));
         workbench.textual_highlights_scanned(id, model, version, "foo".into(), vec![(0, 0..3), (1, 4..7), (2, 0..3)], cx);
         assert_eq!(workbench.editors.active().unwrap().highlights, [(0, 0..3), (1, 4..7), (2, 0..3)]);
+    });
+    cx.run_until_parked();
+    answer_each(&receiver, vec![Value::Null], cx);
+    assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 4..7), (2, 0..3)]);
+}
+
+#[gpui::test]
+fn switching_enabled_modes_preserves_the_origin_of_an_empty_split_answer(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "highlights-enabled-switch", "foo\nbar foo\nfoo\n");
+    run(&workbench, cx, "workbench.action.splitEditorRight");
+    workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
+    run(&workbench, cx, "cursorDown");
+    answer_each(&receiver, vec![json!([])], cx);
+    set_occurrences(&workbench, cx, "multiFile");
+    workbench.update(cx, |workbench, cx| {
+        workbench.activate_group(workbench.editors.other_groups[0].id);
+        cx.notify();
     });
     cx.run_until_parked();
     answer_each(&receiver, vec![Value::Null], cx);
