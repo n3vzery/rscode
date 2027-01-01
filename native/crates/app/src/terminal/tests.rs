@@ -960,6 +960,33 @@ fn normal_command_rows_follow_a_scroll_before_an_alternate_screen_resize() {
 }
 
 #[test]
+fn resizing_and_changing_history_in_vim_keeps_decorations_on_the_prompt_across_switches() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(&b"\r\n".repeat(8), &colors);
+    instance.process(COMMAND_START, &colors);
+    instance.process(COMMAND_END, &colors);
+    instance.process(b"last", &colors);
+    assert_eq!(instance.term.history_size(), 6);
+    assert_eq!(instance.decorated_commands(), [(Some(0), 8, Some(0))]);
+
+    // At eight rows only two rows remain in history. At four rows all six
+    // return to history, where the smaller limit can actually evict two.
+    for (height, scrolling_history, history) in [(8, 4, 2), (4, 6, 6), (8, 4, 2), (4, 4, 4), (8, 4, 2)] {
+        instance.process(b"\x1b[?1049h", &colors);
+        assert!(instance.resize(20, height));
+        instance.configure(Config { scrolling_history, ..Config::default() });
+        instance.process(b"\x1b[?1049l", &colors);
+        assert_eq!(instance.term.history_size(), history);
+        let prompt = history as i64 + i64::from(height) - 2;
+        assert_eq!(instance.decorated_commands(), [(Some(0), prompt, Some(0))]);
+        assert_eq!(instance.row_text(prompt), "$ run");
+        assert_eq!(instance.command_row(instance.commands[0].end_line), Some(prompt + 1));
+        assert_eq!(instance.erase_visits, 0);
+    }
+}
+
+#[test]
 fn raising_scrollback_in_vim_rebases_normal_commands_and_navigation_once() {
     let colors = dark_colors();
     let mut instance = small_scrollback_terminal();

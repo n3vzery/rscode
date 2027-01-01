@@ -1186,7 +1186,8 @@ impl TerminalInstance {
         if self.term.columns() == cols as usize && self.term.screen_lines() == rows as usize {
             return false;
         }
-        self.term.resize(cols, rows);
+        let change = self.term.resize(cols, rows);
+        self.apply_history_change(change);
         if let Some(pty) = &self.pty {
             pty.resize(cols, rows);
         }
@@ -1280,6 +1281,10 @@ impl TerminalInstance {
     /// The settings xterm.js reads live (`scrollback`, `wordSeparators`, `cursorStyle`, `vtExtensions`) changed.
     pub fn configure(&mut self, config: Config) {
         let change = self.term.set_options(config);
+        self.apply_history_change(change);
+    }
+
+    fn apply_history_change(&mut self, change: ghostty_vt::HistoryChange) {
         if change.evicted > 0 {
             self.erase_commands(Erase::Scrollback, change.evicted as i64);
         }

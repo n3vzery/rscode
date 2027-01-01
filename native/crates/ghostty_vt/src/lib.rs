@@ -507,6 +507,8 @@ struct NormalRows {
     evicted: usize,
     /// Boundary between history at the switch and rows a later resize may displace.
     first_active: Option<TrackedPoint>,
+    /// Rows before the pin already reflected in the caller's marker coordinates.
+    reported_before_pin: usize,
 }
 
 impl NormalRows {
@@ -514,9 +516,30 @@ impl NormalRows {
     /// inactive. TrackedGridRef::point resolves on the screen that owns the pin.
     fn retained_history(&self) -> usize {
         self.first_active.as_ref()
-            .filter(|pin| pin.has_value())
             .and_then(|pin| pin.point(Space::Screen).unwrap())
             .map_or(0, |point| point.y as usize)
+    }
+
+    fn visible_before_pin(&self, limit: usize) -> usize {
+        // A taller normal screen pulls rows out of history. Only the rows above
+        // its current active area are subject to the limit. After a shrink the
+        // pin can itself be in history, with displaced rows counted on return.
+        let active = self.first_active.as_ref()
+            .and_then(|pin| pin.point(Space::Active).unwrap())
+            .map_or(0, |point| point.y as usize);
+        let history = self.retained_history().saturating_sub(active);
+        active + history.min(limit)
+    }
+
+    fn report_before_pin(&mut self, visible: usize) -> HistoryChange {
+        let mut change = HistoryChange::between(self.reported_before_pin, visible);
+        self.reported_before_pin = visible;
+        // Apply output preceding the switch before exposing any older rows.
+        change.evicted += self.evicted.min(self.original);
+        self.evicted = 0;
+        // Displacement by a shorter screen can remain pending until return.
+        self.original = self.original.saturating_sub(change.evicted).saturating_add(change.restored);
+        change
     }
 }
 
@@ -526,6 +549,12 @@ impl NormalRows {
 pub struct HistoryChange {
     pub evicted: usize,
     pub restored: usize,
+}
+
+impl HistoryChange {
+    fn between(before: usize, after: usize) -> Self {
+        Self { evicted: before.saturating_sub(after), restored: after.saturating_sub(before) }
+    }
 }
 
 /// A split private CSI can switch screens. Literal `?47h` in output must
@@ -662,28 +691,20 @@ impl Term {
 
     /// Applies changed options: the scrollback limit, the word separators and the default cursor.
     pub fn set_options(&mut self, config: Config) -> HistoryChange {
-        let before = (config.scrolling_history != self.config.scrolling_history).then(|| self.normal_history_size());
+        let limit_changed = config.scrolling_history != self.config.scrolling_history;
+        let before = (limit_changed && self.normal_before_alt.is_none()).then(|| self.history_size());
         if config != self.config {
             self.apply_config(&config);
             self.config = config;
         }
-        let Some(before) = before else { return HistoryChange::default() };
-        let after = self.normal_history_size();
-        let mut evicted = before.saturating_sub(after);
-        let restored = after.saturating_sub(before);
-        if let Some(rows) = &mut self.normal_before_alt {
-            // Apply output preceding the switch before exposing any older rows.
-            evicted += rows.evicted.min(rows.original);
-            rows.evicted = 0;
-            // A shorter screen may already have displaced rows whose loss is
-            // only observable on return. Keep them in the original count.
-            rows.original = rows.original.saturating_sub(evicted).saturating_add(restored);
+        if let Some(before) = before {
+            return HistoryChange::between(before, self.history_size());
         }
-        HistoryChange { evicted, restored }
-    }
-
-    fn normal_history_size(&self) -> usize {
-        self.normal_before_alt.as_ref().map_or_else(|| self.history_size(), |rows| rows.retained_history().min(self.config.scrolling_history))
+        if limit_changed && let Some(rows) = &mut self.normal_before_alt {
+            let visible = rows.visible_before_pin(self.config.scrolling_history);
+            return rows.report_before_pin(visible);
+        }
+        HistoryChange::default()
     }
 
     fn apply_config(&mut self, config: &Config) {
@@ -768,25 +789,26 @@ impl Term {
             if screen == Screen::Alternate {
                 screen = self.write_to_screen(part, screen);
                 if screen != Screen::Alternate && let Some(rows) = &mut normal {
-                    // PageList.zig trimTrailingBlankRows would stop at a retained bottom
-                    // pin. Count only the extra rows hidden by resizing the inactive screen.
-                    let hidden = rows.retained_history().saturating_sub(self.config.scrolling_history);
+                    // The pin can be above the visible history limit. Compare its
+                    // last reported position with its actual position after resize.
+                    rows.evicted += rows.reported_before_pin.saturating_add(self.hidden_rows()).saturating_sub(rows.retained_history());
                     rows.first_active = None;
-                    rows.evicted += self.hidden_rows().saturating_sub(hidden);
                 }
                 continue;
             }
 
             let history = self.scrollback_rows();
             let bottom = self.bottommost_line();
-            let old_row = history.min(self.config.scrolling_history) + bottom.0 as usize;
-            let rows = normal.get_or_insert(NormalRows { original: old_row + 1, evicted: 0, first_active: None });
+            let visible = history.min(self.config.scrolling_history);
+            let old_row = visible + bottom.0 as usize;
+            let rows = normal.get_or_insert(NormalRows { original: old_row + 1, evicted: 0, first_active: None, reported_before_pin: 0 });
             // Only a possible DECSET needs a persistent pin. Row zero lies above
-            // every trailing blank row a height shrink can trim.
+            // the trailing blank rows PageList.zig trimTrailingBlankRows can trim.
             let first_active = (entering && history != 0).then(|| self.track(Point::new(Line(0), Column(0))));
             let anchor = self.track(Point::new(bottom, Column(0)));
             screen = self.write_to_screen(part, screen);
             if screen == Screen::Alternate {
+                rows.reported_before_pin = if first_active.is_some() { visible } else { 0 };
                 rows.first_active = first_active;
             } else if let Some(point) = self.tracked_point(&anchor) {
                 let new_row = self.history_size() as i64 + i64::from(point.line.0);
@@ -819,9 +841,12 @@ impl Term {
         self.raw.reset();
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) {
+    /// Resize both screens and report any older normal rows exposed by growth
+    /// while the alternate screen is active.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> HistoryChange {
         self.selection = None;
         let size = self.handler().size;
+        let growing = cols == size.columns && rows > size.rows;
         self.raw.resize(cols.max(1), rows.max(1), size.cell_width, size.cell_height).unwrap();
         if size.columns != cols || size.rows != rows {
             self.resize_generation = self.resize_generation.wrapping_add(1);
@@ -829,6 +854,15 @@ impl Term {
         let size = &mut self.handler().size;
         size.rows = rows;
         size.columns = cols;
+        // Growth can expose rows above the old cap even without a new setting.
+        // The return path only reports losses, so report these rows now.
+        if growing && let Some(normal) = &mut self.normal_before_alt {
+            let visible = normal.visible_before_pin(self.config.scrolling_history);
+            if visible > normal.reported_before_pin {
+                return normal.report_before_pin(visible);
+            }
+        }
+        HistoryChange::default()
     }
 
     /// Two reads at the same dimensions may span a resize that moved buffer rows.

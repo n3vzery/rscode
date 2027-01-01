@@ -164,6 +164,55 @@ fn eviction_counts_include_real_rows_displaced_by_a_resize_between_split_switche
 }
 
 #[test]
+fn eviction_counts_use_the_live_history_boundary_after_growing_the_alternate_screen() {
+    let mut term = Term::new(20, 4, Config { scrolling_history: 6, ..Config::default() });
+    term.advance(&b"\r\n".repeat(8));
+    term.advance(b"$ run\r\nlast");
+    assert_eq!(term.history_size(), 6);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049h"), 0);
+    let growth = term.resize(20, 8);
+    assert_eq!((growth.evicted, growth.restored), (0, 0));
+    // Ghostty resolves both points on the inactive normal screen. The pin
+    // remains at buffer row six but moves to active row four.
+    let pin = term.normal_before_alt.as_ref().unwrap().first_active.as_ref().unwrap();
+    assert_eq!(pin.point(Space::Screen).unwrap().unwrap().y, 6);
+    assert_eq!(pin.point(Space::Active).unwrap().unwrap().y, 4);
+    for (scrolling_history, evicted, restored) in [(4, 0, 0), (1, 1, 0), (4, 0, 1)] {
+        let change = term.set_options(Config { scrolling_history, ..Config::default() });
+        assert_eq!((change.evicted, change.restored), (evicted, restored));
+    }
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 0);
+    assert_eq!(term.history_size(), 2);
+    assert_eq!(text(&term, 6), "$ run");
+}
+
+#[test]
+fn eviction_counts_charge_a_shrink_after_a_limit_change_in_the_same_alternate_session() {
+    let mut term = Term::new(20, 4, Config { scrolling_history: 6, ..Config::default() });
+    term.advance(&b"\r\n".repeat(9));
+    term.advance(b"last");
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049h"), 0);
+    term.resize(20, 8);
+    let change = term.set_options(Config { scrolling_history: 4, ..Config::default() });
+    assert_eq!((change.evicted, change.restored), (0, 0));
+    term.resize(20, 4);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 2);
+    assert_eq!(term.history_size(), 4);
+    assert_eq!(text(&term, 3), "last");
+
+    // On the next switch, growth alone exposes the two rows still on the
+    // page. A new cap above the remaining history changes nothing.
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049h"), 0);
+    let growth = term.resize(20, 8);
+    assert_eq!((growth.evicted, growth.restored), (0, 2));
+    let change = term.set_options(Config { scrolling_history: 3, ..Config::default() });
+    assert_eq!((change.evicted, change.restored), (0, 0));
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 0);
+    assert_eq!(term.history_size(), 2);
+    assert_eq!(text(&term, 7), "last");
+}
+
+#[test]
 fn eviction_counts_keep_the_pre_resize_rows_when_the_limit_changes_in_the_alternate_screen() {
     let mut term = Term::new(12, 6, Config { scrolling_history: 2, ..Config::default() });
     term.advance(b"\r\n\r\nA\r\nB\r\nC\r\nD\r\nE\r\nF");
