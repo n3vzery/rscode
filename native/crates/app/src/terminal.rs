@@ -30,7 +30,7 @@ pub mod serialize_html;
 pub mod shell_integration;
 pub mod skip_shell;
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -133,6 +133,13 @@ pub struct TerminalInstance {
     pub prompt_input: prompt_input::PromptInputModel,
     /// commandDetectionCapability.ts `commands`: the finished commands of this session, oldest first.
     pub commands: Vec<FinishedCommand>,
+    /// (Last surviving row, index in `commands`). The cursor can move up between commands.
+    marked_commands: BinaryHeap<(i64, usize)>,
+    #[cfg(test)]
+    erase_visits: usize,
+    /// The bytes of output that `commands` keep, and how many of the oldest keep none: a trim starts past them.
+    finished_output: usize,
+    trimmed_commands: usize,
     /// cwdDetectionCapability.ts `cwds`: each cwd once, the last one entered last.
     pub cwds: Vec<String>,
     /// The marks and output of the command being entered or run.
@@ -184,6 +191,7 @@ pub struct FinishedCommand {
     pub exit_code: Option<i32>,
     /// Milliseconds since the Unix epoch when it finished.
     pub timestamp: u64,
+    /// The text between C and D as the process wrote it, less the alternate screen's and what `trim_output` dropped.
     pub output: String,
     /// The A (prompt start), B (command start), C (executed) and D (finished) lines.
     pub prompt_line: Option<i64>,
@@ -208,129 +216,62 @@ impl FinishedCommand {
     fn last_line(&self) -> Option<i64> {
         [self.prompt_line, self.command_line, self.executed_line, self.end_line].into_iter().flatten().max()
     }
+
+    fn erase_lines(&mut self, erase: Erase, history: i64) {
+        for line in self.lines_mut() {
+            *line = match (*line, erase) {
+                (Some(row), Erase::Display) if row < history => Some(row),
+                (Some(row), Erase::Scrollback) if row >= history => Some(row - history),
+                _ => None,
+            };
+        }
+    }
 }
 
 /// An erase the parser is about to apply: CSI `2J` (the display) or `3J` (the scrollback).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Erase {
     Display,
     Scrollback,
 }
 
-/// Watches the output stream for CSI `2J`/`3J`, as commandDetectionCapability.ts registers a CSI `J` handler:
-/// string sequences (OSC, DCS, APC) are skipped whole, and a sequence the PTY split across chunks still counts.
-#[derive(Default)]
-struct EraseScan {
-    state: ScanState,
-    /// Where the escape being read started in the current chunk; 0 when it started in an earlier one.
-    start: usize,
-}
-
+/// Only CSI with a first parameter of 2 or 3 can erase command marks. An ESC inside a
+/// string ends it or starts a new escape, so OSC, DCS and APC need no payload state here.
 #[derive(Clone, Copy, Default)]
-enum ScanState {
+enum EraseScan {
     #[default]
     Ground,
     Escape,
-    EscapeIntermediate,
-    Csi { first_param: Option<u32>, in_first_param: bool, private: bool, intermediate: bool },
-    /// Inside an OSC (ended by BEL or ST) or another string sequence (ended by ST).
-    String { osc: bool },
-    StringEscape { osc: bool },
+    Csi,
+    First(Erase),
+    More(Erase),
 }
 
 impl EraseScan {
-    /// The erasures in `text`, each as the byte range of its sequence and which erase it is.
-    fn scan(&mut self, text: &str) -> Vec<(usize, usize, Erase)> {
-        // A sequence carried over from the previous chunk started before this one, so its
-        // range here begins at 0; the offset recorded then belongs to that chunk.
-        if !matches!(self.state, ScanState::Ground) {
-            self.start = 0;
-        }
-        let mut erasures = Vec::new();
-        for (index, byte) in text.bytes().enumerate() {
-            self.state = match self.state {
-                ScanState::Ground => match byte {
-                    0x1B => {
-                        self.start = index;
-                        ScanState::Escape
-                    }
-                    _ => ScanState::Ground,
-                },
-                ScanState::Escape => Self::after_escape(byte),
-                ScanState::EscapeIntermediate => match byte {
-                    0x20..=0x2F => ScanState::EscapeIntermediate,
-                    0x1B => {
-                        self.start = index;
-                        ScanState::Escape
-                    }
-                    _ => ScanState::Ground,
-                },
-                ScanState::Csi { mut first_param, mut in_first_param, mut private, mut intermediate } => match byte {
-                    0x30..=0x39 => {
-                        if in_first_param {
-                            first_param = Some(first_param.unwrap_or(0).saturating_mul(10).saturating_add(u32::from(byte - b'0')));
-                        }
-                        ScanState::Csi { first_param, in_first_param, private, intermediate }
-                    }
-                    b';' | b':' => {
-                        in_first_param = false;
-                        ScanState::Csi { first_param, in_first_param, private, intermediate }
-                    }
-                    0x3C..=0x3F => {
-                        private = true;
-                        ScanState::Csi { first_param, in_first_param, private, intermediate }
-                    }
-                    0x20..=0x2F => {
-                        intermediate = true;
-                        ScanState::Csi { first_param, in_first_param, private, intermediate }
-                    }
-                    0x40..=0x7E => {
-                        if byte == b'J' && !private && !intermediate {
-                            match first_param {
-                                Some(2) => erasures.push((self.start, index + 1, Erase::Display)),
-                                Some(3) => erasures.push((self.start, index + 1, Erase::Scrollback)),
-                                _ => {}
-                            }
-                        }
-                        ScanState::Ground
-                    }
-                    0x1B => {
-                        self.start = index;
-                        ScanState::Escape
-                    }
-                    // CAN and SUB cancel the sequence in the parser, from any state, so a
-                    // following `J` is printed text, not the erase final.
-                    0x18 | 0x1A => ScanState::Ground,
-                    _ => ScanState::Csi { first_param, in_first_param, private, intermediate },
-                },
-                ScanState::String { osc } => match byte {
-                    0x07 if osc => ScanState::Ground,
-                    0x1B => ScanState::StringEscape { osc },
-                    0x18 | 0x1A => ScanState::Ground,
-                    _ => ScanState::String { osc },
-                },
-                // ST ends the string; any other escape aborts it and starts that escape.
-                ScanState::StringEscape { .. } => match byte {
-                    b'\\' => ScanState::Ground,
-                    _ => {
-                        self.start = index.saturating_sub(1);
-                        Self::after_escape(byte)
-                    }
-                },
+    /// Yield the offset of each final J in this chunk. The PTY may split a CSI at any byte.
+    fn scan(&mut self, text: &str) -> impl Iterator<Item = (usize, Erase)> {
+        let skip = if matches!(self, Self::Ground) { text.find('\x1b').unwrap_or(text.len()) } else { 0 };
+        text.bytes().enumerate().skip(skip).filter_map(move |(offset, byte)| {
+            *self = match (*self, byte) {
+                (_, 0x1b) => Self::Escape,
+                // CAN and SUB cancel the sequence. Other controls can occur inside it.
+                (_, 0x18 | 0x1a) => Self::Ground,
+                (_, 0x00..=0x1f | 0x7f) => *self,
+                (Self::Escape, b'[') => Self::Csi,
+                (Self::Csi, b'0') => Self::Csi,
+                (Self::Csi, b'2') => Self::First(Erase::Display),
+                (Self::Csi, b'3') => Self::First(Erase::Scrollback),
+                (Self::First(erase), b';' | b':') => Self::More(erase),
+                (Self::More(_), b'0'..=b'9' | b';' | b':') => *self,
+                (Self::First(erase) | Self::More(erase), b'J') => {
+                    *self = Self::Ground;
+                    return Some((offset, erase));
+                }
+                // A private prefix, an intermediate or any other final disqualifies this CSI.
+                _ => Self::Ground,
             };
-        }
-        erasures
-    }
-
-    fn after_escape(byte: u8) -> ScanState {
-        match byte {
-            b'[' => ScanState::Csi { first_param: None, in_first_param: true, private: false, intermediate: false },
-            b']' => ScanState::String { osc: true },
-            b'P' | b'X' | b'^' | b'_' => ScanState::String { osc: false },
-            0x20..=0x2F => ScanState::EscapeIntermediate,
-            0x1B => ScanState::Escape,
-            _ => ScanState::Ground,
-        }
+            None
+        })
     }
 }
 
@@ -346,6 +287,9 @@ pub struct Processed {
 
 /// terminalProcessManager.ts `ErrorLaunchThresholdDuration`: an exit this soon after launch is a failed launch.
 const ERROR_LAUNCH_THRESHOLD: Duration = Duration::from_millis(500);
+
+/// The raw output kept per cell of the scrollback: a character and its color sequences, the size of Ghostty's cell.
+const OUTPUT_BYTES_PER_CELL: usize = 8;
 
 impl TerminalInstance {
     pub fn new(id: u32, launch: ShellLaunchConfig, cols: u16, rows: u16, config: Config) -> (Self, Option<PtyReceiver>) {
@@ -392,6 +336,11 @@ impl TerminalInstance {
             shell_type: None,
             prompt_input: prompt_input::PromptInputModel::default(),
             commands: Vec::new(),
+            marked_commands: BinaryHeap::new(),
+            #[cfg(test)]
+            erase_visits: 0,
+            finished_output: 0,
+            trimmed_commands: 0,
             cwds: Vec::new(),
             current: FinishedCommand::default(),
             erase_scan: EraseScan::default(),
@@ -515,13 +464,11 @@ impl TerminalInstance {
         }
         let mut shell_events = Vec::new();
         let mut fed = 0;
+        let input_state = self.prompt_input.state();
         let mut input_changed = false;
         let mut render_hold_released = false;
         for sequence in self.shell_integration.scan(&text) {
-            if self.shell_integration.executing() && sequence.start > fed {
-                self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..sequence.start].to_owned()));
-            }
-            render_hold_released |= self.feed(&text[fed..sequence.end], colors);
+            render_hold_released |= self.feed_output(&text[fed..sequence.end], sequence.start.saturating_sub(fed), &mut shell_events, colors);
             fed = sequence.end;
             if let Some(data) = sequence.payload.strip_prefix("99;") {
                 self.osc99_sequences.push(data.to_owned());
@@ -530,7 +477,7 @@ impl TerminalInstance {
                 self.clipboard_sequence(data);
             }
             let cursor = self.buffer_cursor();
-            let command_start = self.shell_integration.command_start_point();
+            let command_start = self.shell_integration.command_start_point(self.current.prompt_line, self.current.command_line);
             input_changed |= self.prompt_sequence(&sequence.payload, cursor);
             for event in self.shell_integration.handle(&sequence.payload, cursor) {
                 let event = match event {
@@ -547,10 +494,9 @@ impl TerminalInstance {
                 self.push_shell_event(&mut shell_events, event);
             }
         }
-        if self.shell_integration.executing() && fed < text.len() {
-            self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..].to_owned()));
-        }
-        render_hold_released |= self.feed(&text[fed..], colors);
+        render_hold_released |= self.feed_output(&text[fed..], text.len() - fed, &mut shell_events, colors);
+        // An erase can end input without an OSC command event.
+        input_changed |= self.prompt_input.state() != input_state;
         input_changed |= self.prompt_input.sync(&self.term);
         if input_changed && self.recording.is_some() {
             self.record(json!({ "type": "promptInputChange", "data": self.prompt_input.get_combined_string(false) }));
@@ -558,10 +504,26 @@ impl TerminalInstance {
         Processed { text, shell_events, input_changed, render_hold_released }
     }
 
+    /// Feeds `text` to the screen. While a command runs, the first `output` bytes are its output: the rest is the
+    /// sequence that ends the text. Returns what `feed` does.
+    fn feed_output(&mut self, text: &str, output: usize, events: &mut Vec<ShellEvent>, colors: &colors::TerminalColors) -> bool {
+        if !self.shell_integration.executing() || output == 0 {
+            return self.feed(text, colors);
+        }
+        let data = &text[..output];
+        let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let render_hold_released = self.feed(text, colors);
+        // terminalCommand.ts `getOutput` finds no line of vim's or less's screen in the buffer.
+        if !alternate || !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.keep_output(data);
+        }
+        events.push(ShellEvent::ExecutionData(data.to_owned()));
+        render_hold_released
+    }
+
     /// Keeps `commands` and `cwds` as the command and cwd detection capabilities do, then queues the event.
     fn push_shell_event(&mut self, events: &mut Vec<ShellEvent>, event: ShellEvent) {
         match &event {
-            ShellEvent::ExecutionData(data) => self.current.output.push_str(data),
             ShellEvent::CommandFinished(command) => {
                 let mut finished = std::mem::take(&mut self.current);
                 finished.command = command.command_line.clone();
@@ -570,16 +532,59 @@ impl TerminalInstance {
                 finished.exit_code = command.exit_code;
                 finished.timestamp = now_ms();
                 finished.duration = finished.executed_timestamp.map_or(0, |executed| finished.timestamp.saturating_sub(executed));
-                self.commands.push(finished);
+                finished.output.shrink_to_fit();
+                self.push_finished_command(finished);
             }
             ShellEvent::Cwd(cwd) => {
                 self.cwds.retain(|seen| seen != cwd);
                 self.cwds.push(cwd.clone());
             }
             ShellEvent::CommandExecuted(command) => self.current.command = command.command_line.clone(),
-            ShellEvent::CommandDetectionAdded => {}
+            ShellEvent::CommandDetectionAdded | ShellEvent::ExecutionData(_) => {}
         }
         events.push(event);
+    }
+
+    fn push_finished_command(&mut self, command: FinishedCommand) {
+        if let Some(last) = command.last_line() {
+            self.marked_commands.push((last, self.commands.len()));
+        }
+        self.finished_output += command.output.len();
+        self.commands.push(command);
+        self.trim_output();
+    }
+
+    fn keep_output(&mut self, data: &str) {
+        self.current.output.push_str(data);
+        // At twice the limit, so a trim moves no more bytes than came since the last one.
+        if self.current.output.len() / 2 > self.output_limit() {
+            self.trim_output();
+        }
+    }
+
+    /// The most raw output the commands keep together: what the full scrollback and the screen could hold.
+    fn output_limit(&self) -> usize {
+        let lines = self.term.max_history_size().saturating_add(self.term.screen_lines());
+        lines.saturating_mul(self.term.columns() * OUTPUT_BYTES_PER_CELL)
+    }
+
+    /// Drops the oldest output over the limit, as the scrollback drops its oldest lines.
+    fn trim_output(&mut self) {
+        let mut excess = (self.finished_output + self.current.output.len()).saturating_sub(self.output_limit());
+        while excess > 0 {
+            let finished = self.commands.get_mut(self.trimmed_commands);
+            let is_finished = finished.is_some();
+            let output = &mut finished.unwrap_or(&mut self.current).output;
+            let cut = output.ceil_char_boundary(excess.min(output.len()));
+            output.drain(..cut);
+            excess = excess.saturating_sub(cut);
+            // The running command fills its buffer again, and macOS caches each large block that a shrink frees.
+            if is_finished {
+                output.shrink_to_fit();
+                self.trimmed_commands += usize::from(output.is_empty());
+                self.finished_output -= cut;
+            }
+        }
     }
 
     /// The prompt input model's side of shellIntegrationAddon.ts: B starts the input, C and D end it, `P;Prompt=`
@@ -637,20 +642,23 @@ impl TerminalInstance {
         };
         self.term.set_default_colors(DefaultColors { palette: colors.palette.map(rgb), foreground: rgb(colors.foreground), background: rgb(colors.background), cursor: rgb(colors.cursor) });
         self.term.set_cell_size(self.cell_size.0 as u32, self.cell_size.1 as u32);
-        // An erase drops the commands it covers where it occurs in the stream, as the CSI `J` handler in
-        // commandDetectionCapability.ts does, so the text is parsed up to each erase first.
+        // As in commandDetectionCapability.ts's CSI handler, sample the active screen and
+        // history just before J takes effect. Each J goes to the parser with the next slice.
+        let mut scan = self.erase_scan;
+        let bytes = text.as_bytes();
         let mut fed = 0;
-        for (start, end, erase) in self.erase_scan.scan(text) {
-            self.term.advance(text[fed..start].as_bytes());
+        for (offset, erase) in scan.scan(text) {
+            if fed < offset {
+                self.term.advance(&bytes[fed..offset]);
+            }
+            fed = offset;
             let history = self.term.history_size() as i64;
-            let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
-            self.term.advance(text[start..end].as_bytes());
-            fed = end;
-            if !alternate {
+            if (erase != Erase::Scrollback || history > 0) && !self.term.mode().contains(TermMode::ALT_SCREEN) {
                 self.erase_commands(erase, history);
             }
         }
-        self.term.advance(text[fed..].as_bytes());
+        self.erase_scan = scan;
+        self.term.advance(&bytes[fed..]);
         let effects = self.term.take_effects();
         if !effects.pty_write.is_empty() {
             self.write_to_pty(effects.pty_write, Input::Reply);
@@ -662,28 +670,48 @@ impl TerminalInstance {
         effects.render_hold_released
     }
 
-    /// commandDetectionCapability.ts `_clearCommandsInViewport` for CSI `2J`: the lines in the viewport are
-    /// forgotten, the scrollback's stay. CSI `3J` forgets the scrollback's lines and the rest shift up by the
-    /// history it removed, since their lines are absolute. Records themselves stay: Workbench holds their
-    /// positions as identities for open menus and pickers, so removing one would retarget those actions at
-    /// another command. A record with no lines left decorates nothing and offers no mark to navigate to, and a
-    /// command spanning the boundary keeps the lines that survive.
+    /// Keep command indices stable for terminal_output_to_host and open menus and pickers.
+    /// Only commands that still have a marker participate in subsequent erases.
+    fn erase_finished_commands(&mut self, erase: Erase, history: i64) {
+        let mut visit = |index: usize| {
+            #[cfg(test)]
+            {
+                self.erase_visits += 1;
+            }
+            let command = &mut self.commands[index];
+            command.erase_lines(erase, history);
+            command.last_line()
+        };
+        if erase == Erase::Display && history > 0 {
+            // Stop as soon as the highest row left is in scrollback. A command across the
+            // boundary can still have an earlier prompt there after its output disappears.
+            while self.marked_commands.peek().is_some_and(|&(last, _)| last >= history) {
+                let (_, index) = self.marked_commands.pop().unwrap();
+                if let Some(last) = visit(index) {
+                    self.marked_commands.push((last, index));
+                }
+            }
+        } else {
+            // Every live marker moves or disappears. Rebuild the heap in its own storage
+            // in linear time instead of popping and pushing each entry separately.
+            let mut markers = std::mem::take(&mut self.marked_commands).into_vec();
+            markers.retain_mut(|(last, index)| {
+                let Some(row) = visit(*index) else { return false };
+                *last = row;
+                true
+            });
+            self.marked_commands = markers.into();
+        }
+    }
+
+    /// commandDetectionCapability.ts `_clearCommandsInViewport`: CSI 2J erases the visible
+    /// rows. CSI 3J drops scrollback, shifting the surviving markers up by that many rows.
     fn erase_commands(&mut self, erase: Erase, history: i64) {
+        self.erase_finished_commands(erase, history);
+        self.current.erase_lines(erase, history);
+        self.prompt_input.move_command_start(self.current.command_line);
         match erase {
             Erase::Display => {
-                // Every command is checked: the cursor can move up between commands, so a newer
-                // command can end in the scrollback while an older one still reaches the viewport.
-                // A command that ends in the scrollback is skipped by its last line alone.
-                for command in std::iter::once(&mut self.current).chain(self.commands.iter_mut().rev()) {
-                    if command.last_line().is_some_and(|line| line < history) {
-                        continue;
-                    }
-                    for line in command.lines_mut() {
-                        if line.is_some_and(|line| line >= history) {
-                            *line = None;
-                        }
-                    }
-                }
                 if matches!(self.current_mark, marks::CurrentMark::Line(line) if line >= history) {
                     self.current_mark = marks::CurrentMark::Bottom;
                 }
@@ -695,11 +723,6 @@ impl TerminalInstance {
                 });
             }
             Erase::Scrollback => {
-                for command in self.commands.iter_mut().chain([&mut self.current]) {
-                    for line in command.lines_mut() {
-                        *line = (*line).filter(|line| *line >= history).map(|line| line - history);
-                    }
-                }
                 self.current_mark = match self.current_mark {
                     marks::CurrentMark::Line(line) if line >= history => marks::CurrentMark::Line(line - history),
                     marks::CurrentMark::Line(_) => marks::CurrentMark::Top,
@@ -810,12 +833,17 @@ impl TerminalInstance {
     pub fn input(&mut self, data: &str) {
         self.cursor_initialized = true;
         self.current_mark = marks::CurrentMark::Bottom;
+        self.write_input(data);
+        self.follow_input(data);
+    }
+
+    /// Hover reports still reach the process and recorder without acting as typed text.
+    pub(crate) fn write_input(&mut self, data: &str) {
         if self.recording.is_some() {
             self.record(json!({ "type": "input", "data": data }));
         }
         self.last_input_event = Some(data.to_owned());
         self.write_to_pty(data.as_bytes().to_vec(), Input::User);
-        self.follow_input(data);
     }
 
     /// `record` of Record Terminal Session: the event goes to the recording, if one runs.
@@ -962,20 +990,16 @@ impl TerminalInstance {
         // screen's rows survive underneath, so its command lines, mark and highlight stay,
         // as they do for a PTY erase there.
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
-            // xtermTerminal.ts `clear` also clears the command detection capability's commands; their lines are
-            // forgotten but the records stay, as in `erase_commands`, and the running command's prompt survives
-            // only on the cursor's line, which becomes the buffer's first.
-            for command in &mut self.commands {
-                for line in command.lines_mut() {
-                    *line = None;
-                }
-            }
+            // xtermTerminal.ts `clearBuffer` clears every finished command and keeps the prompt
+            // on the cursor's line, which becomes the buffer's first.
+            self.erase_finished_commands(Erase::Display, 0);
             self.current_mark = marks::CurrentMark::Bottom;
             self.navigation_highlight = None;
             let kept = self.term.history_size() as i64 + cursor.line.0 as i64;
             for line in self.current.lines_mut() {
                 *line = (*line == Some(kept)).then_some(0);
             }
+            self.prompt_input.move_command_start(self.current.command_line);
         }
         self.scroll(Scroll::Bottom);
         // SU (no scrollback in a full scroll region), ED 3 and CUP, as xterm.js `clear` moves the lines.

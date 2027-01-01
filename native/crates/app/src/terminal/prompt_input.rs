@@ -157,6 +157,18 @@ impl PromptInputModel {
         true
     }
 
+    /// Follow the B marker across an erase. If it was removed, the next B starts
+    /// fresh input even when the shell redraws the prompt without a C or D first.
+    pub(super) fn move_command_start(&mut self, line: Option<i64>) {
+        self.command_start_line = line;
+        if line.is_none() && self.state == PromptInputState::Input {
+            self.state = PromptInputState::Unknown;
+            self.value.clear();
+            self.cursor_index = Some(0);
+            self.ghost_text_index = None;
+        }
+    }
+
     /// promptInputModel.ts `_handleCommandStartChanged`: the command now starts at the cursor's column.
     pub fn command_start_changed(&mut self, term: &Term) {
         if self.state != PromptInputState::Input {

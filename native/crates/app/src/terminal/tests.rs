@@ -498,73 +498,192 @@ fn clear_keeps_the_cursor_line_as_the_first_line() {
     assert_eq!(instance.term.cursor().point, Point::new(Line(0), Column(4)));
 }
 
-/// commandDetectionCapability.ts `_clearCommandsInViewport`: CSI `2J` forgets the command lines in the
-/// viewport and keeps the scrollback's, CSI `3J` forgets the scrollback's and shifts the rest, and an erase
-/// on the alternate screen touches neither. Records stay, so positions held by open menus keep their command.
-/// A sequence split across chunks still counts, wherever in the first chunk it started.
+#[test]
+fn the_erase_scanner_recognizes_only_plain_csi_j_across_any_split() {
+    let text = concat!(
+        "λ[2J\x1b]0;[3J\x07\x1bP[2J\x1b\\\x1b_[3J\x1b\\",
+        "\x1b[?2J\x1b[>3J\x1b[2 J\x1b[20J\x1b[;2J\x1b[3K\x1b[2\x18J\x1b[3\x1aJ",
+        "\x1b[002;1J\x1b[3J",
+    );
+    for split in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+        let mut scan = EraseScan::default();
+        let mut found: Vec<_> = scan.scan(&text[..split]).collect();
+        found.extend(scan.scan(&text[split..]).map(|(offset, erase)| (split + offset, erase)));
+        assert_eq!(found, [(text.len() - 5, Erase::Display), (text.len() - 1, Erase::Scrollback)], "split at {split}");
+    }
+}
+
+fn command_at(line: i64) -> FinishedCommand {
+    FinishedCommand { prompt_line: Some(line), exit_code: Some(0), ..Default::default() }
+}
+
+/// commandDetectionCapability.ts `_clearCommandsInViewport`. The cursor can move up between
+/// commands, so a newer command in scrollback cannot hide an older one in the viewport.
 #[test]
 fn erasing_the_display_drops_the_commands_it_covers() {
-    let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
     let colors = dark_colors();
-    let (mut instance, _receiver) = TerminalInstance::new(1, launch, 20, 3, Config { scrolling_history: 100, ..Config::default() });
+    let mut instance = small_scrollback_terminal();
     instance.process(b"1\r\n2\r\n3\r\n4\r\n5", &colors);
     let history = instance.term.history_size() as i64;
     assert!(history > 0);
-    let command = |prompt_line| FinishedCommand { prompt_line: Some(prompt_line), exit_code: Some(0), ..Default::default() };
-    instance.commands = vec![command(0), command(history + 1)];
-    instance.current = command(history + 2);
+    instance.push_finished_command(FinishedCommand { end_line: Some(history), ..command_at(0) });
+    instance.push_finished_command(command_at(history + 1));
+    instance.push_finished_command(command_at(0));
+    instance.current = command_at(history + 2);
+    instance.current_mark = marks::CurrentMark::Line(history);
     let highlight = |rows| Some(marks::NavigationHighlight { rows, outline_until: Instant::now() });
     instance.navigation_highlight = highlight(0..=history + 1);
     instance.process(b"\x1b[H\x1b[2J", &colors);
-    assert_eq!(instance.commands.iter().map(|command| command.prompt_line).collect::<Vec<_>>(), [Some(0), None], "the viewport line goes, the scrollback one stays, records keep their positions");
+    assert_eq!(instance.commands.iter().map(|command| command.prompt_line).collect::<Vec<_>>(), [Some(0), None, Some(0)]);
+    assert_eq!(instance.commands[0].end_line, None, "only the part in the viewport goes");
     assert_eq!(instance.current.prompt_line, None);
-    assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(0..=history - 1), "a highlight spanning the boundary keeps its scrollback rows");
+    assert_eq!(instance.current_mark, marks::CurrentMark::Bottom);
+    assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(0..=history - 1));
     instance.navigation_highlight = highlight(history..=history + 1);
     instance.process(b"\x1b[2J", &colors);
     assert!(instance.navigation_highlight.is_none(), "a highlight on erased rows goes, whatever mark anchored it");
-    instance.commands[0].executed_line = Some(history);
+    assert_eq!(instance.erase_visits, 2, "the second erase never revisits the part in scrollback");
+
+    instance.push_finished_command(FinishedCommand { executed_line: Some(history), ..command_at(0) });
+    instance.current_mark = marks::CurrentMark::Line(history + 1);
+    instance.navigation_highlight = highlight(0..=history + 1);
     instance.process(b"\x1b[3J", &colors);
     assert_eq!(instance.commands[0].prompt_line, None, "the scrollback line goes with the scrollback");
-    assert_eq!(instance.commands[0].executed_line, Some(0), "a command spanning the boundary keeps its surviving line, shifted");
-    instance.commands = vec![command(0)];
-    instance.process(b"\x1b[?1049h\x1b[2J\x1b[?1049l", &colors);
+    assert_eq!(instance.commands[3].prompt_line, None);
+    assert_eq!(instance.commands[3].executed_line, Some(0), "the surviving line shifts");
+    assert_eq!(instance.current_mark, marks::CurrentMark::Line(1));
+    assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(0..=1));
+}
+
+#[test]
+fn split_and_cancelled_erases_follow_the_parser_and_keep_the_normal_screen() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.push_finished_command(command_at(0));
+    instance.process(b"\x1b[?1049h\x1b[2J\x1b[3J\x1b[?1049l", &colors);
     assert_eq!(instance.commands[0].prompt_line, Some(0), "an alternate-screen erase keeps the lines");
     instance.process(b"some output before the erase\x1b[2", &colors);
     instance.process(b"J", &colors);
-    assert_eq!(instance.commands[0].prompt_line, None, "a split sequence still erases, without slicing the new chunk by the old offset");
+    assert_eq!(instance.commands[0].prompt_line, None, "the offset of a split sequence belongs to the old chunk");
     instance.process(b"\x1b[2", &colors);
     instance.clear();
-    instance.commands = vec![command(0)];
+    instance.push_finished_command(command_at(0));
     instance.process(b"J", &colors);
-    assert_eq!(instance.commands[0].prompt_line, Some(0), "Clear aborts the split sequence at the scanner as at the parser, so its continuation erases nothing");
-    instance.commands = vec![command(0)];
+    assert_eq!(instance.commands[1].prompt_line, Some(0), "Clear aborts the split sequence");
     instance.process(b"\x1b[2\x18J\x1b[3\x1aJ", &colors);
-    assert_eq!(instance.commands[0].prompt_line, Some(0), "CAN and SUB cancel the CSI in the parser, so the J after them is printed text, not an erase");
+    assert_eq!(instance.commands[1].prompt_line, Some(0), "CAN and SUB cancel the CSI");
     instance.process(b"\x1b[?1049h", &colors);
     instance.clear();
     instance.process(b"\x1b[?1049l", &colors);
-    assert_eq!(instance.commands[0].prompt_line, Some(0), "Clear on the alternate screen keeps the normal screen's command lines");
+    assert_eq!(instance.commands[1].prompt_line, Some(0), "Clear on the alternate screen keeps the normal screen's command lines");
+}
+
+/// A single 64 KiB PTY packet can hold 16,384 erases. Count finished records touched,
+/// independently of the speed of the machine running the test.
+#[test]
+fn repeated_erases_visit_only_the_affected_commands() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
     instance.process(b"1\r\n2\r\n3\r\n4\r\n5", &colors);
     let history = instance.term.history_size() as i64;
     assert!(history > 0);
-    instance.commands = vec![command(history + 1), command(0)];
-    instance.current = FinishedCommand::default();
-    instance.process(b"\x1b[2J", &colors);
-    assert_eq!(instance.commands.iter().map(|command| command.prompt_line).collect::<Vec<_>>(), [None, Some(0)], "a newer command in the scrollback does not hide an older one in the viewport, since the cursor can move up between commands");
+    instance.push_finished_command(command_at(history));
+    for _ in 0..4096 {
+        instance.push_finished_command(command_at(0));
+    }
+    instance.process(&b"\x1b[2J".repeat(16 * 1024), &colors);
+    assert_eq!(instance.erase_visits, 1, "only the first command reached the viewport");
+
+    instance.push_finished_command(command_at(history + 1));
+    instance.process(&b"\x1b[3J".repeat(16 * 1024), &colors);
+    assert_eq!(instance.erase_visits, 1 + 4096 + 1, "the first 3J shifts live markers, the rest have no scrollback");
+    assert_eq!(instance.commands.last().unwrap().prompt_line, Some(1));
+    instance.process(b"\x1b[2J\x1b[2J", &colors);
+    assert_eq!(instance.erase_visits, 1 + 4096 + 1 + 1);
+    assert!(instance.marked_commands.is_empty());
+    assert_eq!(instance.commands.len(), 4098, "every record is still addressable");
 }
 
-/// The `clear` command itself: its prompt is erased by its own output, so the finished command it records
-/// has no line to decorate, and the commands before it in the viewport are gone.
+/// The `clear` command's own output erases its prompt. Both finishes in one chunk must
+/// still address their respective output in terminal_output_to_host.
 #[test]
 fn a_clear_command_leaves_no_command_decorations() {
-    let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
     let colors = dark_colors();
-    let (mut instance, _receiver) = TerminalInstance::new(1, launch, 20, 6, Config::default());
-    instance.commands = vec![FinishedCommand { command: "ls".into(), prompt_line: Some(0), exit_code: Some(0), ..Default::default() }];
-    instance.process(b"\x1b]633;A\x07$ \x1b]633;B\x07clear\r\n\x1b]633;C\x07\x1b[H\x1b[2J\x1b[3J\x1b]633;D;0\x07", &colors);
-    assert_eq!(instance.commands.len(), 2, "the earlier record stays at its position: {:?}", instance.commands);
+    let mut instance = small_scrollback_terminal();
+    let processed = instance.process(concat!(
+        "\x1b]633;A\x07$ \x1b]633;B\x07ls\r\n\x1b]633;C\x07out\r\n\x1b]633;D;0\x07",
+        "\x1b]633;A\x07$ \x1b]633;B\x07clear\r\n\x1b]633;C\x07\x1b[H\x1b[2J\x1b[3J\x1b]633;D;0\x07",
+    ).as_bytes(), &colors);
+    assert_eq!(processed.shell_events.iter().filter(|event| matches!(event, ShellEvent::CommandFinished(_))).count(), 2);
+    assert_eq!(instance.commands.len(), 2);
+    assert_eq!(instance.commands[0].output, "out\r\n");
+    assert_eq!(instance.commands[1].output, "\x1b[H\x1b[2J\x1b[3J");
+    assert_eq!(instance.finished_output, instance.commands[0].output.len() + instance.commands[1].output.len());
     assert_eq!(instance.commands[1].prompt_line, None);
     assert!(instance.decorated_commands().is_empty(), "{:?}", instance.decorated_commands());
+}
+
+/// Without OSC 633 E, both promptInputModel.ts `_sync` and `extractCommandLine`
+/// read from B. CSI 3J and xtermTerminal.ts `clearBuffer` move that same row.
+#[test]
+fn partial_input_follows_its_prompt_when_scrollback_disappears() {
+    let colors = dark_colors();
+    for clear_buffer in [false, true] {
+        let mut instance = small_scrollback_terminal();
+        instance.process(b"1\r\n2\r\n3\r\n4\r\n\x1b]633;A\x07$ \x1b]633;B\x07ec", &colors);
+        assert!(instance.term.history_size() > 0);
+        assert_eq!(instance.prompt_input.value(), "ec");
+        let row = if clear_buffer {
+            instance.clear();
+            0
+        } else {
+            instance.process(b"\x1b[3J", &colors);
+            3
+        };
+        assert_eq!(instance.term.history_size(), 0);
+        assert_eq!((instance.current.prompt_line, instance.current.command_line), (Some(row), Some(row)));
+        assert!(instance.process(b"ho ok", &colors).input_changed);
+        assert_eq!(instance.prompt_input.value(), "echo ok");
+        let processed = instance.process(b"\x1b]633;C\x07\x1b]633;D;0\x07", &colors);
+        let [ShellEvent::CommandExecuted(command), ShellEvent::CommandFinished(finished)] = processed.shell_events.as_slice() else {
+            panic!("expected execution and finish, got {:?}", processed.shell_events);
+        };
+        assert_eq!(command.command_line, "echo ok");
+        assert_eq!(command.confidence, shell_integration::CONFIDENCE_MEDIUM);
+        assert!(!command.is_trusted);
+        assert_eq!(finished.command_line, command.command_line);
+        assert_eq!(instance.commands[0].command_line, Some(row));
+    }
+}
+
+#[test]
+fn an_erased_prompt_cannot_lend_confidence_to_a_surviving_command_line() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    let processed = instance.process(b"\x1b]633;A\x07prompt\r\n1\r\n2\r\n3\r\n$ \x1b]633;B\x07who\x1b[3J\x1b]633;C\x07", &colors);
+    assert_eq!(instance.current.prompt_line, None);
+    assert_eq!(instance.current.command_line, Some(3));
+    let Some(ShellEvent::CommandExecuted(command)) = processed.shell_events.last() else { panic!("missing execution") };
+    assert_eq!(command.command_line, "who");
+    assert_eq!(command.confidence, shell_integration::CONFIDENCE_LOW);
+}
+
+#[test]
+fn an_erased_command_start_never_reads_an_unrelated_row_or_loses_the_finish() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(b"\x1b]633;A\x07$ \x1b]633;B\x07old", &colors);
+    let erased = instance.process(b"\r\nunrelated\r\n2\r\n3\r\n4\x1b[3J", &colors);
+    assert!(erased.input_changed);
+    assert!(instance.prompt_input.value().is_empty());
+    assert_eq!(instance.current.command_line, None);
+    instance.process(b"\x1b]633;C\x07output\x1b]633;D;0\x07", &colors);
+    assert_eq!(instance.commands.len(), 1);
+    assert!(instance.commands[0].command.is_empty());
+    assert_eq!(instance.commands[0].output, "output");
+
+    instance.process(b"\x1b]633;A\x07$ \x1b]633;B\x07old\x1b[2J\x1b[H\x1b]633;A\x07$ \x1b]633;B\x07new", &colors);
+    assert_eq!(instance.prompt_input.value(), "new", "a redrawn prompt can send B again before C or D");
 }
 
 /// terminalInstance.ts `_onProcessExit`: after the launch, an exit alert shows with `showExitAlert` unless the last
@@ -609,6 +728,118 @@ fn a_task_terminal_echoes_its_command_and_records_it_as_a_command() {
     assert_eq!(lines, [" *  Executing task: echo hi", "", "hi", " *  Terminal will be reused"]);
     let command = &instance.commands[0];
     assert_eq!((command.command.as_str(), command.exit_code, command.prompt_line, command.is_trusted), ("echo hi", Some(0), Some(0), true));
+}
+
+/// 6 lines of scrollback over a screen of 4 by 20 columns: the commands keep `SMALL_OUTPUT_LIMIT` bytes of output.
+fn small_scrollback_terminal() -> TerminalInstance {
+    let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+    TerminalInstance::new(1, launch, 20, 4, Config { scrolling_history: 6, ..Config::default() }).0
+}
+
+const SMALL_OUTPUT_LIMIT: usize = 10 * 20 * OUTPUT_BYTES_PER_CELL;
+const COMMAND_START: &[u8] = b"\x1b]633;A\x07$ \x1b]633;B\x07run\r\n\x1b]633;C\x07";
+const COMMAND_END: &[u8] = b"\x1b]633;D;0\x07";
+
+/// The commands' outputs together are the end of all that the commands printed, cut at the limit alone.
+#[test]
+fn the_commands_keep_the_end_of_their_output_up_to_the_limit() {
+    let colors = dark_colors();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |end: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % end
+    };
+    for _ in 0..20 {
+        let mut instance = small_scrollback_terminal();
+        let mut printed = String::new();
+        for finished in 1..=30 {
+            instance.process(COMMAND_START, &colors);
+            let command_start = printed.len();
+            let packets = if random(5) == 0 { 200 } else { random(20) };
+            for _ in 0..packets {
+                let packet: String = (0..random(12)).map(|_| ["\r\n", "zażółć ", "🙂", "\x1b[31mred\x1b[0m", "\rprogress", "\x1b[2A", "text "][random(7) as usize]).collect();
+                instance.process(packet.as_bytes(), &colors);
+                printed += &packet;
+                let kept = &instance.current.output;
+                assert!(printed[command_start..].ends_with(kept.as_str()));
+                assert!(kept.len() <= 2 * SMALL_OUTPUT_LIMIT + 1 && kept.len() + 3 >= SMALL_OUTPUT_LIMIT.min(printed.len() - command_start), "{} bytes", kept.len());
+            }
+            instance.process(COMMAND_END, &colors);
+            assert_eq!(instance.commands.len(), finished, "a command stays without its output");
+            let kept: String = instance.commands.iter().map(|command| command.output.as_str()).collect();
+            assert!(printed.ends_with(&kept));
+            assert_eq!(instance.finished_output, kept.len());
+            assert!(instance.commands[..instance.trimmed_commands].iter().all(|command| command.output.is_empty()));
+            assert!(kept.len() <= SMALL_OUTPUT_LIMIT && kept.len() + 3 >= SMALL_OUTPUT_LIMIT.min(printed.len()), "{} bytes", kept.len());
+        }
+    }
+}
+
+/// The macOS allocator caches the large blocks a process frees: a buffer that each trim gave back and the next output
+/// grew again kept 70 MB of them.
+#[test]
+fn a_running_command_keeps_its_buffer_across_trims() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    let line = b"18 characters long\r\n";
+    instance.process(COMMAND_START, &colors);
+    for _ in 0..2 * SMALL_OUTPUT_LIMIT / line.len() {
+        instance.process(line, &colors);
+    }
+    let capacity = instance.current.output.capacity();
+    let mut trims = 0;
+    for _ in 0..1000 {
+        let before = instance.current.output.len();
+        instance.process(line, &colors);
+        trims += usize::from(instance.current.output.len() < before);
+        assert_eq!(instance.current.output.capacity(), capacity, "after {trims} trims");
+    }
+    assert!(trims > 5, "{trims} trims");
+    instance.process(COMMAND_END, &colors);
+    let output = &instance.commands[0].output;
+    assert_eq!(output.capacity(), output.len(), "a finished command gives its spare capacity back");
+}
+
+/// terminalCommand.ts `getOutput` reads the lines the buffer still holds: a trimmed output has each of them, with
+/// a color change per word.
+#[test]
+fn a_trimmed_output_has_every_line_of_the_scrollback() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(COMMAND_START, &colors);
+    for line in 0..500 {
+        instance.process(format!("\x1b[32mline\x1b[0m \x1b[38;5;208m{line}\x1b[0m \x1b[1;34mżółw 🙂\x1b[0m\r\n").as_bytes(), &colors);
+    }
+    instance.process(COMMAND_END, &colors);
+    let output = &instance.commands[0].output;
+    assert!(!output.contains("m0\x1b"), "the first line is gone");
+    assert_eq!(instance.term.history_size(), 6);
+    for (row, line) in (-6..3).zip(491..500) {
+        assert!(screen_line(&instance, row).starts_with(&format!("line {line}")));
+        assert!(output.contains(&format!("m{line}\x1b[0m \x1b[1;34mżółw 🙂")), "line {line} is in the buffer");
+    }
+}
+
+/// The screen of vim or less is not in the buffer that terminalCommand.ts `getOutput` reads: only what the command
+/// prints on the normal screen is kept, so it does not push the earlier commands' output out.
+#[test]
+fn the_alternate_screen_is_not_kept_as_output() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    for packet in [COMMAND_START, b"earlier\r\n", COMMAND_END, COMMAND_START, b"before\r\n", b"\x1b[?1049h"] {
+        instance.process(packet, &colors);
+    }
+    let mut events = Vec::new();
+    for frame in 0..1000 {
+        events.extend(instance.process(format!("\x1b[Hframe {frame}\r\n~\r\n~").as_bytes(), &colors).shell_events);
+    }
+    assert_eq!(events.len(), 1000, "the extension host still hears every packet");
+    instance.process(b"\x1b[?1049lafter\r\n", &colors);
+    instance.process(COMMAND_END, &colors);
+    let outputs: Vec<&str> = instance.commands.iter().map(|command| command.output.as_str()).collect();
+    assert_eq!(outputs, ["earlier\r\n", "before\r\n\x1b[?1049h\x1b[?1049lafter\r\n"]);
 }
 
 /// terminalStatusList.ts `primary`: the most severe status, a later one winning a tie unless only the earlier has an icon.
