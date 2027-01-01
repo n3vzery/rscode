@@ -778,6 +778,27 @@ const COMMAND_START: &[u8] = b"\x1b]633;A\x07$ \x1b]633;B\x07run\r\n\x1b]633;C\x
 const COMMAND_END: &[u8] = b"\x1b]633;D;0\x07";
 
 #[test]
+fn raising_the_limit_moves_decorations_and_sticky_scroll_below_newly_visible_history() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    // Ghostty already has more rows than the configured six before the first prompt.
+    instance.process(&b"\r\n".repeat(15), &colors);
+    instance.process(COMMAND_START, &colors);
+    instance.process(b"one\r\ntwo\r\nthree\r\n", &colors);
+    instance.process(COMMAND_END, &colors);
+    assert_eq!(instance.decorated_commands(), [(Some(0), 5, Some(0))]);
+    assert_eq!(instance.sticky_scroll(3, &[]).unwrap().start, 5);
+
+    instance.configure(Config { scrolling_history: 12, ..Config::default() });
+    assert_eq!(instance.term.history_size(), 12);
+    assert_eq!(instance.decorated_commands(), [(Some(0), 11, Some(0))]);
+    let sticky = instance.sticky_scroll(3, &[]).unwrap();
+    assert_eq!(sticky.start, 11);
+    assert_eq!(instance.row_text(sticky.start), "$ run");
+    assert_eq!(instance.erase_visits, 0);
+}
+
+#[test]
 fn restoring_hidden_scrollback_moves_live_markers_without_reviving_a_disposed_prompt() {
     let colors = dark_colors();
     let mut instance = small_scrollback_terminal();
@@ -892,6 +913,22 @@ fn active_input_and_navigation_follow_eviction_before_an_erase() {
     assert!(instance.navigation_highlight.is_none());
     assert_eq!(instance.current.command_line, None);
     assert!(instance.decorated_commands().is_empty());
+}
+
+#[test]
+fn normal_command_rows_follow_a_scroll_before_an_alternate_screen_resize() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(&b"\r\n".repeat(9), &colors);
+    instance.process(COMMAND_START, &colors);
+    instance.process(COMMAND_END, &colors);
+    assert_eq!(instance.decorated_commands(), [(Some(0), 8, Some(0))]);
+    instance.process(b"before\r\n\x1b[?1049h", &colors);
+    assert!(instance.resize(21, 4));
+    instance.process(b"alternate\r\n\x1b[?1049l", &colors);
+    assert_eq!(instance.decorated_commands(), [(Some(0), 7, Some(0))]);
+    assert_eq!(instance.row_text(7), "$ run");
+    assert_eq!(instance.row_text(8), "before");
 }
 
 /// The commands' outputs together are the end of all that the commands printed, cut at the limit alone.

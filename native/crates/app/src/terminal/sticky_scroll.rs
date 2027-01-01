@@ -37,7 +37,7 @@ impl TerminalInstance {
             return None;
         }
         let start_line = self.command_row(command.command_line)?;
-        if partial && command.executed_line.is_none() {
+        if partial && self.command_row(command.executed_line).is_none() {
             return None;
         }
 

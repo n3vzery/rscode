@@ -11,7 +11,7 @@ impl TerminalInstance {
     /// `_getMarkers(skipEmptyCommands: true)`: commands with an exit code, then the executed current command.
     fn command_marks(&self) -> Vec<i64> {
         let mut marks: Vec<i64> = self.commands.iter().filter(|command| command.exit_code.is_some()).filter_map(|command| self.command_start_row(command)).collect();
-        if let (Some(prompt), Some(_)) = (self.command_row(self.current.prompt_line), self.current.executed_line) {
+        if let (Some(prompt), Some(_)) = (self.command_row(self.current.prompt_line), self.command_row(self.current.executed_line)) {
             marks.push(prompt);
         }
         marks

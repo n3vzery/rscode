@@ -186,79 +186,54 @@ impl TerminalInstance {
     /// terminalCommand.ts `getOutputMatch`: the output's lines from the anchor, each tested alone, until `length`
     /// lines are read; the first that matches gives the match.
     pub fn output_match(&self, command: &FinishedCommand, matcher: &OutputMatcher) -> Option<OutputMatch> {
-        let (start, end) = (self.command_row(command.executed_line)?, self.command_row(command.end_line)?);
-        let mut lines: Vec<String> = Vec::new();
-        let mut found: Option<(String, usize)> = None;
-        let note = |lines: &mut Vec<String>, index: usize, found: &mut Option<(String, usize)>| {
-            if found.is_none() && matcher.line_matcher.is_match(&lines[index]) {
-                *found = Some((lines[index].clone(), index));
-            }
-        };
-        if matcher.anchor_bottom {
-            let mut line = end - matcher.offset;
-            while line >= start {
-                let mut wrapped_start = line;
-                while wrapped_start >= start && self.row_is_continuation(wrapped_start) {
-                    wrapped_start -= 1;
-                }
-                lines.insert(0, self.joined_rows(wrapped_start, line));
-                note(&mut lines, 0, &mut found);
-                if lines.len() >= matcher.length {
-                    break;
-                }
-                line = wrapped_start - 1;
-            }
-        } else {
-            let mut line = start + matcher.offset;
-            while line < end {
-                let mut wrapped_end = line;
-                while wrapped_end + 1 < end && self.row_is_continuation(wrapped_end + 1) {
-                    wrapped_end += 1;
-                }
-                lines.push(self.joined_rows(line, wrapped_end));
-                let last = lines.len() - 1;
-                note(&mut lines, last, &mut found);
-                if lines.len() >= matcher.length {
-                    break;
-                }
-                line = wrapped_end + 1;
-            }
-        }
-        let (text, _) = found?;
+        let lines = self.output_lines(command, matcher, matcher.anchor_bottom, matcher.length.max(1))?;
+        let matches = |line: &&String| matcher.line_matcher.is_match(line);
+        let text = if matcher.anchor_bottom { lines.iter().rfind(matches) } else { lines.iter().find(matches) }?.clone();
         OutputMatch::from_captures(&matcher.line_matcher, &text, lines)
     }
 
-    /// commandDetectionCapability.ts `getLinesForCommand`, for an extension's matcher.
+    /// commandDetectionCapability.ts `getLinesForCommand`: a bottom anchor pops the
+    /// last line over the limit, a top anchor shifts the first at the limit. Read
+    /// directly from the end that survives, even when the command filled history.
     pub fn lines_for_command(&self, command: &FinishedCommand, matcher: &OutputMatcher) -> Option<Vec<String>> {
-        let (start, end) = (self.command_row(command.executed_line)?, self.command_row(command.end_line)?);
-        let mut lines: Vec<String> = Vec::new();
+        let limit = if matcher.anchor_bottom { matcher.length } else { matcher.length.saturating_sub(1) };
+        self.output_lines(command, matcher, !matcher.anchor_bottom, limit)
+    }
+
+    /// Both matchers require C and a live D. If C fell off the top, begin at the
+    /// first retained row, excluding rows later exposed by a larger history limit.
+    fn output_lines(&self, command: &FinishedCommand, matcher: &OutputMatcher, from_bottom: bool, limit: usize) -> Option<Vec<String>> {
+        let mut first = command.executed_line?.max(self.command_floor) - self.command_origin;
+        let mut last = self.command_row(command.end_line)?;
         if matcher.anchor_bottom {
-            let mut line = end - matcher.offset;
-            while line >= start {
-                let mut wrapped_start = line;
-                while wrapped_start >= start && self.row_is_continuation(wrapped_start) {
-                    wrapped_start -= 1;
-                }
-                lines.insert(0, self.joined_rows(wrapped_start, line));
-                if lines.len() > matcher.length {
-                    lines.pop();
-                }
-                line = wrapped_start - 1;
+            last = last.saturating_sub(matcher.offset.max(0));
+            if first <= last && first > self.command_floor - self.command_origin && self.row_is_continuation(first) {
+                first -= 1;
             }
         } else {
-            let mut line = start + matcher.offset;
-            while line < end {
-                let mut wrapped_end = line;
-                while wrapped_end + 1 < end && self.row_is_continuation(wrapped_end + 1) {
-                    wrapped_end += 1;
+            first = first.saturating_add(matcher.offset.max(0));
+            last -= 1;
+        }
+        let mut lines = Vec::new();
+        while first <= last && lines.len() < limit {
+            if from_bottom {
+                let mut start = last;
+                while start > first && self.row_is_continuation(start) {
+                    start -= 1;
                 }
-                lines.push(self.joined_rows(line, wrapped_end));
-                // Upstream drops the first line once `length` lines are read, so at most `length - 1` stay.
-                if lines.len() == matcher.length {
-                    lines.remove(0);
+                lines.push(self.joined_rows(start, last));
+                last = start - 1;
+            } else {
+                let mut end = first;
+                while end < last && self.row_is_continuation(end + 1) {
+                    end += 1;
                 }
-                line = wrapped_end + 1;
+                lines.push(self.joined_rows(first, end));
+                first = end + 1;
             }
+        }
+        if from_bottom {
+            lines.reverse();
         }
         Some(lines)
     }
@@ -275,6 +250,9 @@ impl TerminalInstance {
 
     /// `getXtermLineContent`: the rows' text, each trimmed at its end.
     fn joined_rows(&self, start: i64, end: i64) -> String {
+        // terminalCommand.ts and commandDetectionCapability.ts cap the joined text, even when
+        // a single wrapped line spans all of scrollback. Both endpoints are included.
+        let end = end.min(start + (4096 / self.term.columns().max(1)) as i64);
         (start..=end).map(|line| self.row_text(line)).collect()
     }
 }
@@ -286,12 +264,17 @@ mod tests {
     use super::*;
     use crate::terminal::{ShellLaunchConfig, colors};
 
-    fn run(output: &str, exit_code: i32, command: &str) -> TerminalInstance {
+    fn terminal() -> (TerminalInstance, colors::TerminalColors) {
         let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
         let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
         let colors = colors::TerminalColors::new(&crate::theme::load_theme(&[themes], "Dark Modern").unwrap());
         let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
-        let (mut instance, _) = TerminalInstance::new(1, launch, 80, 10, Config { scrolling_history: 100, ..Config::default() });
+        let (instance, _) = TerminalInstance::new(1, launch, 80, 10, Config { scrolling_history: 100, ..Config::default() });
+        (instance, colors)
+    }
+
+    fn run(output: &str, exit_code: i32, command: &str) -> TerminalInstance {
+        let (mut instance, colors) = terminal();
         let output = output.replace('\n', "\r\n");
         instance.process(format!("\x1b]633;A\x07$ \x1b]633;B\x07{command}\r\n\x1b]633;E;{command}\x07\x1b]633;C\x07{output}\x1b]633;D;{exit_code}\x07").as_bytes(), &colors);
         instance
@@ -299,6 +282,17 @@ mod tests {
 
     fn fixes(instance: &TerminalInstance) -> Vec<(String, String)> {
         instance.builtin_quick_fixes(instance.commands.last().unwrap()).into_iter().map(|fix| (fix.id.clone(), fix.label())).collect()
+    }
+
+    #[test]
+    fn a_wrapped_quick_fix_line_reads_only_the_xterm_prefix() {
+        let instance = run(&format!("{}\n", "x".repeat(80 * 60)), 1, "npm run x");
+        let matcher = OutputMatcher { line_matcher: Regex::new("x").unwrap(), anchor_bottom: false, offset: 0, length: 2 };
+        let command = &instance.commands[0];
+        let lines = instance.lines_for_command(command, &matcher).unwrap();
+        assert_eq!(lines, ["x".repeat(80 * (1 + 4096 / 80))]);
+        let outside = OutputMatcher { offset: i64::MAX, ..matcher };
+        assert!(instance.lines_for_command(command, &outside).unwrap().is_empty());
     }
 
     #[test]
@@ -323,11 +317,53 @@ mod tests {
         assert!(fixes(&instance).is_empty());
     }
 
+    const NODE_START: &str = "\x1b]633;A\x07$ \x1b]633;B\x07node server.js\r\n\x1b]633;E;node server.js\x07";
+    const PORT_ERROR: &str = "Error: listen EADDRINUSE: address already in use :::3000";
+
+    #[test]
+    fn quick_fixes_use_the_retained_output_tail_after_c_scrolled_out_before_d() {
+        let (mut instance, colors) = terminal();
+        instance.process(format!("{NODE_START}\x1b]633;C\x07").as_bytes(), &colors);
+        instance.process(&b"earlier\r\n".repeat(120), &colors);
+        assert_eq!(instance.command_row(instance.current.executed_line), None);
+        instance.process(format!("{PORT_ERROR}\r\n\x1b]633;D;1\x07").as_bytes(), &colors);
+        assert_eq!(fixes(&instance), [("Free Port".to_owned(), "Free port 3000".to_owned())]);
+        let matcher = OutputMatcher { line_matcher: Regex::new("EADDRINUSE").unwrap(), anchor_bottom: false, offset: 0, length: 3 };
+        assert_eq!(instance.lines_for_command(&instance.commands[0], &matcher).unwrap(), ["earlier", PORT_ERROR]);
+
+        instance.process(b"\x1b[2J", &colors);
+        assert!(fixes(&instance).is_empty(), "D was erased");
+        assert!(instance.lines_for_command(&instance.commands[0], &matcher).is_none());
+    }
+
+    #[test]
+    fn an_absent_or_display_erased_c_cannot_match_unrelated_output() {
+        let matcher = OutputMatcher { line_matcher: Regex::new("EADDRINUSE").unwrap(), anchor_bottom: true, offset: 0, length: 3 };
+        for start in ["", "\x1b]633;C\x07\x1b[2J\x1b[H"] {
+            let (mut instance, colors) = terminal();
+            instance.process(format!("{NODE_START}{start}{PORT_ERROR}\r\n\x1b]633;D;1\x07").as_bytes(), &colors);
+            let command = &instance.commands[0];
+            assert!(instance.command_row(command.end_line).is_some());
+            assert!(instance.output_match(command, &matcher).is_none());
+            assert!(instance.lines_for_command(command, &matcher).is_none());
+        }
+    }
+
     #[test]
     fn lines_for_an_extension_matcher_keep_the_first_ones_read_upward() {
         // `getLinesForCommand` pops the bottom line once over `length`, so the top lines of the range stay.
         let instance = run("one\ntwo\nthree\n", 1, "npm run x");
         let matcher = OutputMatcher { line_matcher: Regex::new("x").unwrap(), anchor_bottom: true, offset: 1, length: 2 };
         assert_eq!(instance.lines_for_command(instance.commands.last().unwrap(), &matcher).unwrap(), ["one", "two"]);
+    }
+
+    #[test]
+    fn extension_line_limits_count_wrapped_rows_as_one_line_from_either_anchor() {
+        let wrapped = "x".repeat(85);
+        let instance = run(&format!("one\n{wrapped}\nthree\nfour\n"), 1, "npm run x");
+        let bottom = OutputMatcher { line_matcher: Regex::new("x").unwrap(), anchor_bottom: true, offset: 1, length: 2 };
+        let top = OutputMatcher { anchor_bottom: false, length: 3, ..bottom.clone() };
+        assert_eq!(instance.lines_for_command(&instance.commands[0], &bottom).unwrap(), ["one", wrapped.as_str()]);
+        assert_eq!(instance.lines_for_command(&instance.commands[0], &top).unwrap(), ["three", "four"]);
     }
 }

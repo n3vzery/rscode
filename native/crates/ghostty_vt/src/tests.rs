@@ -95,11 +95,12 @@ fn eviction_counts_rows_across_page_pruning_wrapping_and_the_alternate_screen() 
         assert_eq!(term.advance_with_eviction(b"\r\n\r\n"), 2);
         assert_eq!(term.history_size(), 6);
     }
-    assert_eq!(term.advance_with_eviction(b"12345"), 1, "the fifth cell wraps");
     assert_eq!(term.advance_with_eviction(b"\x1b[H\x1b[4;1H"), 0, "cursor motion does not scroll");
     assert_eq!(term.advance_with_eviction(b"\r\n\x1b[?1049h"), 0);
+    term.resize(5, 4);
     assert_eq!(term.advance_with_eviction(&b"\r\n".repeat(100)), 0);
     assert_eq!(term.advance_with_eviction(b"\x1b[?1049l\r\n"), 2, "one normal row on either side of the switch");
+    assert_eq!(term.advance_with_eviction(b"123456"), 1, "the sixth cell wraps");
     assert_eq!(term.advance_with_eviction(&b"\r\n".repeat(100)), 10, "all old rows are gone");
 }
 

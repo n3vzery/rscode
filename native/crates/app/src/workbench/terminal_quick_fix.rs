@@ -105,8 +105,8 @@ impl Workbench {
     /// builtin fixes and the providers' answers, if any, replace them.
     pub(super) fn terminal_command_finished_quick_fixes(&mut self, id: u32, cx: &mut Context<Self>) {
         let Some(instance) = self.terminal_view.instance(id) else { return };
-        let Some(command) = instance.commands.last() else { return };
-        let index = instance.commands.len() - 1;
+        let Some(index) = instance.last_nonempty_command else { return };
+        let command = &instance.commands[index];
         let builtin = instance.builtin_quick_fixes(command);
         let selectors = self.extensions.iter()
             .flat_map(|extension| extension.description["contributes"]["terminalQuickFixes"].as_array().into_iter().flatten())
@@ -118,9 +118,7 @@ impl Workbench {
             requests.push((selector, output));
         }
         let command_line = command.command.clone();
-        if !command_line.is_empty() {
-            self.terminal_view.quick_fixes.shown.remove(&id);
-        }
+        self.terminal_view.quick_fixes.shown.remove(&id);
         if builtin.is_empty() && requests.is_empty() {
             return;
         }
@@ -130,9 +128,7 @@ impl Workbench {
             let mut fixes = builtin;
             for (selector, output) in requests {
                 let Ok(Some((call, extension))) = workbench.update(cx, |workbench, _| {
-                    if !workbench.accepts_terminal_quick_fixes(id, index) {
-                        return None;
-                    }
+                    workbench.terminal_quick_fix_line(id, index)?;
                     let (_, extension) = workbench.terminal_view.quick_fixes.providers.iter().find(|(provider, _)| *provider == selector.id)?.clone();
                     let command_match = selector.command_line.captures(&command_line)?;
                     let match_result = json!({
@@ -157,7 +153,7 @@ impl Workbench {
                 return;
             }
             let _ = workbench.update(cx, |workbench, cx| {
-                if !workbench.accepts_terminal_quick_fixes(id, index) {
+                if workbench.terminal_quick_fix_line(id, index).is_none() {
                     return;
                 }
                 workbench.terminal_view.quick_fixes.shown.insert(id, Shown { command: index, fixes: Rc::new(fixes) });
@@ -167,18 +163,21 @@ impl Workbench {
         .detach();
     }
 
-    /// A provider may resolve after Clear or after a newer command finished.
-    fn accepts_terminal_quick_fixes(&self, id: u32, index: usize) -> bool {
-        let Some(instance) = self.terminal_view.instance(id) else { return false };
-        instance.commands.len() == index + 1 && instance.command_row(instance.commands[index].end_line).is_some()
+    /// An empty prompt leaves a pending answer eligible. A newer nonempty command
+    /// or the loss of the finish marker invalidates pending and published fixes alike.
+    fn terminal_quick_fix_line(&self, id: u32, index: usize) -> Option<i64> {
+        let instance = self.terminal_view.instance(id)?;
+        if instance.last_nonempty_command != Some(index) {
+            return None;
+        }
+        instance.command_row(instance.commands.get(index)?.end_line)
     }
 
     /// quickFixAddon.ts `registerMarker()`: the bulb follows the line of D, including
     /// scrollback cuts between finishing, rendering and accepting a fix.
     pub(super) fn live_terminal_quick_fixes(&self, id: u32) -> Option<(&Shown, i64)> {
         let shown = self.terminal_view.quick_fixes.shown.get(&id)?;
-        let instance = self.terminal_view.instance(id)?;
-        let line = instance.command_row(instance.commands.get(shown.command)?.end_line)?;
+        let line = self.terminal_quick_fix_line(id, shown.command)?;
         Some((shown, line))
     }
 
@@ -247,7 +246,7 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             killed.await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
-                if !workbench.accepts_terminal_quick_fixes(id, command) {
+                if workbench.terminal_quick_fix_line(id, command).is_none() {
                     return;
                 }
                 let Some(instance) = workbench.terminal_view.instance(id) else { return };
@@ -435,11 +434,16 @@ mod tests {
         cx.run_until_parked();
         assert!(!messages.try_iter().any(|message| message.method == "$activateByEvent" && message.args.first() == Some(&json!("onTerminalQuickFixRequest:ms-vscode.npm-audit"))));
 
-        // Succeeding `npm install` with vulnerability warnings activates `ms-vscode.npm-audit` and queries the host.
-        workbench.update_in(cx, |workbench, window, cx| {
+        // An empty Enter in the same read as D must not hide npm's finish.
+        const EMPTY_ENTER: &str = "\r\n\x1b]633;E;\x07\x1b]633;C\x07\x1b]633;D;0\x07\x1b]633;A\x07$ \x1b]633;B\x07";
+        let install = workbench.update_in(cx, |workbench, window, cx| {
             let output = "added 120 packages, and audited 121 packages in 3s\r\n\r\n3 vulnerabilities (1 moderate, 2 high)\r\n\r\nTo address all issues, run:\r\n  npm audit fix\r\n\r\nRun `npm audit` for details.\r\n";
-            let data = format!("\x1b]633;A\x07$ \x1b]633;B\x07npm install\r\n\x1b]633;E;npm install\x07\x1b]633;C\x07{output}\x1b]633;D;0\x07\x1b]633;A\x07$ \x1b]633;B\x07");
+            let data = format!("\x1b]633;A\x07$ \x1b]633;B\x07npm install\r\n\x1b]633;E;npm install\x07\x1b]633;C\x07{output}\x1b]633;D;0\x07\x1b]633;A\x07$ \x1b]633;B\x07{EMPTY_ENTER}");
             workbench.terminal_data(id, data.as_bytes(), window, cx);
+            let commands = &workbench.terminal_view.instance(id).unwrap().commands;
+            assert!(commands.last().unwrap().command.is_empty());
+            assert_eq!(commands[commands.len() - 2].command, "npm install");
+            commands.len() - 2
         });
         let activation = messages.try_iter().find(|message| message.method == "$activateByEvent" && message.args == [json!("onTerminalQuickFixRequest:ms-vscode.npm-audit"), json!(0)]).expect("activates ms-vscode.npm-audit");
         workbench.update_in(cx, |workbench, window, cx| {
@@ -454,10 +458,23 @@ mod tests {
         assert_eq!(provide.args[1]["commandLine"], json!("npm install"));
         let captured = provide.args[1]["outputMatch"]["regexMatch"][1].as_str().expect("captured vulnerability block");
         assert!(captured.contains("npm audit fix") && captured.contains("npm audit"), "captured: {captured:?}");
+        // A second empty Enter arrives while the provider is still answering.
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.terminal_data(id, EMPTY_ENTER.as_bytes(), window, cx);
+            let commands = &workbench.terminal_view.instance(id).unwrap().commands;
+            assert_eq!(commands.len(), install + 3);
+            assert!(commands.last().unwrap().command.is_empty());
+        });
         let _ = provide.reply.expect("provide call").send(Ok(json!([{ "terminalCommand": "npm audit fix" }, { "terminalCommand": "npm audit" }])));
         cx.run_until_parked();
 
-        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.terminal.showQuickFixes", Vec::new(), window, cx)));
+        assert!(!messages.try_iter().any(|message| message.method == "$provideTerminalQuickFixes"), "empty prompts must not request the same fixes again");
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert_eq!(workbench.live_terminal_quick_fixes(id).unwrap().0.command, install);
+            workbench.terminal_data(id, EMPTY_ENTER.as_bytes(), window, cx);
+            assert_eq!(workbench.live_terminal_quick_fixes(id).unwrap().0.command, install);
+            workbench.execute_command("workbench.action.terminal.showQuickFixes", Vec::new(), window, cx);
+        });
         let labels = workbench.read_with(cx, |workbench, _| workbench.action_widget_labels());
         assert_eq!(labels, ["Quick Fix", "Run: npm audit fix", "Run: npm audit"]);
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("acceptSelectedCodeAction", Vec::new(), window, cx)));
@@ -465,20 +482,21 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(*written.borrow(), "npm audit fix\r");
 
-        // The provider is already activated. Erase the next command's D marker
-        // while its request is outstanding and deliver the answer afterwards.
-        workbench.update_in(cx, |workbench, window, cx| {
-            let data = b"\x1b]633;A\x07$ \x1b]633;B\x07npm install\r\n\x1b]633;E;npm install\x07\x1b]633;C\x071 vulnerability\r\n\x1b]633;D;0\x07";
-            workbench.terminal_data(id, data, window, cx);
-        });
-        cx.run_until_parked();
-        let late = messages.try_iter().find(|message| message.method == "$provideTerminalQuickFixes").expect("second provider request");
-        workbench.update_in(cx, |workbench, window, cx| {
-            workbench.terminal_data(id, b"\x1b[2J", window, cx);
-        });
-        let _ = late.reply.expect("provide call").send(Ok(json!([{ "terminalCommand": "npm audit fix" }])));
-        cx.run_until_parked();
-        assert!(workbench.read_with(cx, |workbench, _| !workbench.terminal_view.quick_fixes.shown.contains_key(&id)));
+        // A subsequent real command or the loss of D still invalidates a late reply.
+        for invalidate in ["\x1b]633;A\x07$ \x1b]633;B\x07echo ok\r\n\x1b]633;E;echo ok\x07\x1b]633;C\x07ok\r\n\x1b]633;D;0\x07", "\x1b[2J"] {
+            workbench.update_in(cx, |workbench, window, cx| {
+                let data = b"\x1b]633;A\x07$ \x1b]633;B\x07npm install\r\n\x1b]633;E;npm install\x07\x1b]633;C\x071 vulnerability\r\n\x1b]633;D;0\x07";
+                workbench.terminal_data(id, data, window, cx);
+            });
+            cx.run_until_parked();
+            let late = messages.try_iter().find(|message| message.method == "$provideTerminalQuickFixes").expect("provider request");
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.terminal_data(id, invalidate.as_bytes(), window, cx);
+            });
+            let _ = late.reply.expect("provide call").send(Ok(json!([{ "terminalCommand": "npm audit fix" }])));
+            cx.run_until_parked();
+            assert!(workbench.read_with(cx, |workbench, _| !workbench.terminal_view.quick_fixes.shown.contains_key(&id)));
+        }
     }
 
     /// End-to-end extension integration (#352910): starts the real Bun extension host with the 1.151.0 `vscode.npm`

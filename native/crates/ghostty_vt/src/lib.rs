@@ -625,8 +625,7 @@ impl Term {
 
     /// Parse output and count how many of the old normal-buffer rows fell off the top.
     /// Neither the capped history length nor Ghostty's page-sized pruning gives this
-    /// distance. Follow the old bottom row until this write completes on the normal
-    /// screen. A resize drops the reference first so it cannot keep a blank row alive.
+    /// distance. Follow the old bottom row until the normal screen is active again.
     pub fn advance_with_eviction(&mut self, bytes: &[u8]) -> usize {
         let anchor = self.normal_anchor.take().or_else(|| {
             if self.active_screen() == Screen::Alternate {
@@ -662,7 +661,8 @@ impl Term {
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.selection = None;
-        self.normal_anchor = None;
+        // Only a switch to the alternate screen leaves a normal anchor pending.
+        // Let Ghostty carry it through the resize until we can resolve it on return.
         let size = self.handler().size;
         self.raw.resize(cols.max(1), rows.max(1), size.cell_width, size.cell_height).unwrap();
         let size = &mut self.handler().size;

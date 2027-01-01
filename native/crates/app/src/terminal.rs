@@ -133,6 +133,8 @@ pub struct TerminalInstance {
     pub prompt_input: prompt_input::PromptInputModel,
     /// commandDetectionCapability.ts `commands`: the finished commands of this session, oldest first.
     pub commands: Vec<FinishedCommand>,
+    /// quickFixAddon.ts keeps the previous command's fixes across empty prompts.
+    pub(crate) last_nonempty_command: Option<usize>,
     /// (Last surviving row, index in `commands`). The cursor can move up between commands.
     /// The two ends give the commands lost to scrollback eviction and to a display erase.
     marked_commands: BTreeSet<(i64, usize)>,
@@ -225,11 +227,20 @@ impl FinishedCommand {
     }
 
     fn erase_lines(&mut self, erase: Erase, boundary: i64) {
-        for line in self.lines_mut() {
-            *line = line.filter(|&row| match erase {
-                Erase::Display => row < boundary,
-                Erase::Scrollback => row >= boundary,
-            });
+        match erase {
+            Erase::Display => {
+                for line in self.lines_mut() {
+                    *line = line.filter(|&row| row < boundary);
+                }
+            }
+            Erase::Scrollback => {
+                // Keep the logical C even below the disposal floor. Like a disposed
+                // executedMarker in terminalCommand.ts, it identifies a retained output
+                // tail. An absent C or one erased on the display has no such tail.
+                for line in [&mut self.prompt_line, &mut self.command_line, &mut self.end_line] {
+                    *line = line.filter(|&row| row >= boundary);
+                }
+            }
         }
     }
 }
@@ -342,6 +353,7 @@ impl TerminalInstance {
             shell_type: None,
             prompt_input: prompt_input::PromptInputModel::default(),
             commands: Vec::new(),
+            last_nonempty_command: None,
             marked_commands: BTreeSet::new(),
             command_origin: 0,
             command_floor: 0,
@@ -554,6 +566,9 @@ impl TerminalInstance {
     }
 
     fn push_finished_command(&mut self, command: FinishedCommand) {
+        if !command.command.is_empty() {
+            self.last_nonempty_command = Some(self.commands.len());
+        }
         if let Some(last) = command.last_line() {
             self.marked_commands.insert((last, self.commands.len()));
         }
