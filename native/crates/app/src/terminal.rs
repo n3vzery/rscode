@@ -252,7 +252,7 @@ enum Erase {
     Scrollback,
 }
 
-/// Only CSI with a first parameter of 2 or 3 can erase command marks. An ESC inside a
+/// Ghostty accepts one parameter for ED. Extra parameters and subparameters leave the display intact. An ESC inside a
 /// string ends it or starts a new escape, so OSC, DCS and APC need no payload state here.
 #[derive(Clone, Copy, Default)]
 enum EraseScan {
@@ -261,7 +261,6 @@ enum EraseScan {
     Escape,
     Csi,
     First(Erase),
-    More(Erase),
 }
 
 impl EraseScan {
@@ -278,9 +277,7 @@ impl EraseScan {
                 (Self::Csi, b'0') => Self::Csi,
                 (Self::Csi, b'2') => Self::First(Erase::Display),
                 (Self::Csi, b'3') => Self::First(Erase::Scrollback),
-                (Self::First(erase), b';' | b':') => Self::More(erase),
-                (Self::More(_), b'0'..=b'9' | b';' | b':') => *self,
-                (Self::First(erase) | Self::More(erase), b'J') => {
+                (Self::First(erase), b'J') => {
                     *self = Self::Ground;
                     return Some((offset, erase));
                 }

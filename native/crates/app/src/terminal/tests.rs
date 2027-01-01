@@ -503,7 +503,7 @@ fn the_erase_scanner_recognizes_only_plain_csi_j_across_any_split() {
     let text = concat!(
         "λ[2J\x1b]0;[3J\x07\x1bP[2J\x1b\\\x1b_[3J\x1b\\",
         "\x1b[?2J\x1b[>3J\x1b[2 J\x1b[20J\x1b[;2J\x1b[3K\x1b[2\x18J\x1b[3\x1aJ",
-        "\x1b[002;1J\x1b[3J",
+        "\x1b[2;1J\x1b[2:1J\x1b[3;1J\x1b[3:1J\x1b[002J\x1b[3J",
     );
     for split in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
         let mut scan = EraseScan::default();
@@ -587,6 +587,26 @@ fn erasing_the_display_drops_the_commands_it_covers() {
     assert_eq!(instance.command_row(instance.commands[3].executed_line), Some(0), "the surviving line shifts");
     assert_eq!(instance.current_mark, marks::CurrentMark::Line(1));
     assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(0..=1));
+}
+
+/// Feed both Ghostty and the marker tracker, including an incomplete CSI in the first chunk.
+#[test]
+fn multi_parameter_j_keeps_the_rows_and_their_command_markers() {
+    let colors = dark_colors();
+    for parameter in ["2;1", "2:1", "3;1", "3:1"] {
+        let mut instance = small_scrollback_terminal();
+        instance.process(b"history\r\ndisplay\r\nrow2\r\nrow3\r\nrow4", &colors);
+        assert_eq!(instance.term.history_size(), 1);
+        instance.push_finished_command(command_at(0));
+        instance.push_finished_command(command_at(1));
+        instance.process(format!("\x1b[{parameter}").as_bytes(), &colors);
+        instance.process(b"J", &colors);
+        assert_eq!(instance.term.history_size(), 1, "{parameter}");
+        assert_eq!(instance.row_text(0), "history", "{parameter}");
+        assert_eq!(screen_line(&instance, 0), "display", "{parameter}");
+        assert_eq!(instance.command_start_row(&instance.commands[0]), Some(0), "{parameter}");
+        assert_eq!(instance.command_start_row(&instance.commands[1]), Some(1), "{parameter}");
+    }
 }
 
 #[test]
