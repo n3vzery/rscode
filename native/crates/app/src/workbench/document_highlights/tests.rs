@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui::TestAppContext;
 use serde_json::json;
 
@@ -20,6 +22,15 @@ fn answer_each(receiver: &std::sync::mpsc::Receiver<crate::host_sync::HostMessag
 
 fn highlights(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> Vec<(usize, Range<usize>)> {
     workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().highlights.clone())
+}
+
+fn set_occurrences(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, value: &str) {
+    let value = json!(value);
+    workbench.update(cx, |workbench, cx| {
+        let before = workbench.model_creation_options();
+        let change = workbench.settings.lock().unwrap().update_value("editor.occurrencesHighlight", Some(&value), config::service::Target::User, None, &[]).unwrap();
+        workbench.configuration_changed(&change, before, cx);
+    });
 }
 
 /// `open` loads no language extensions. Without an association, b.md is also plaintext,
@@ -63,15 +74,7 @@ fn occurrences_highlight_off_highlights_nothing_in_the_workbench(cx: &mut TestAp
     run(&workbench, cx, "workbench.action.splitEditorRight");
     let shown = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|editor| editor.highlights.len()).collect::<Vec<_>>());
     assert_eq!(shown(cx), [3, 3], "both groups highlight the word");
-    fn set(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, value: &str) {
-        let value = json!(value);
-        workbench.update(cx, |workbench, cx| {
-            let before = workbench.model_creation_options();
-            let change = workbench.settings.lock().unwrap().update_value("editor.occurrencesHighlight", Some(&value), config::service::Target::User, None, &[]).unwrap();
-            workbench.configuration_changed(&change, before, cx);
-        });
-    }
-    set(&workbench, cx, "off");
+    set_occurrences(&workbench, cx, "off");
     workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
     // The setting handler suppresses every editor at once, the inactive split among them: a host selection
     // there, before the render sweep, runs no textual scan and writes no highlights.
@@ -94,7 +97,7 @@ fn occurrences_highlight_off_highlights_nothing_in_the_workbench(cx: &mut TestAp
     assert_eq!(receiver.try_iter().filter(|message| message.method == "$provideDocumentHighlights").count(), 0, "no provider is asked");
     run(&workbench, cx, "editor.action.wordHighlight.trigger");
     assert!(highlights(&workbench, cx).is_empty());
-    set(&workbench, cx, "singleFile");
+    set_occurrences(&workbench, cx, "singleFile");
     cx.run_until_parked();
     // The setting change alone queries again, before any cursor move: the textual highlights are taken while
     // the provider answer is pending, so the query itself is what separates the change from the move below.
@@ -110,20 +113,12 @@ fn occurrences_highlight_off_highlights_nothing_in_the_workbench(cx: &mut TestAp
 #[gpui::test]
 fn re_enabling_highlights_scans_in_the_background(cx: &mut TestAppContext) {
     let (workbench, cx, receiver, _) = open(cx, "highlights-reenable-background", "foo\nbar foo\nfoo\n");
-    fn set(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, value: &str) {
-        let value = json!(value);
-        workbench.update(cx, |workbench, cx| {
-            let before = workbench.model_creation_options();
-            let change = workbench.settings.lock().unwrap().update_value("editor.occurrencesHighlight", Some(&value), config::service::Target::User, None, &[]).unwrap();
-            workbench.configuration_changed(&change, before, cx);
-        });
-    }
-    set(&workbench, cx, "off");
+    set_occurrences(&workbench, cx, "off");
     run(&workbench, cx, "cursorDown");
     assert!(highlights(&workbench, cx).is_empty(), "nothing highlights while off");
     workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
     let scans = crate::editor::OCCURRENCE_SCANS.with(std::cell::Cell::get);
-    set(&workbench, cx, "singleFile");
+    set_occurrences(&workbench, cx, "singleFile");
     workbench.update_in(cx, |workbench, window, cx| {
         // GPUI's test scheduler can run background work on this thread once we drain it.
         workbench.refresh_document_highlights(window, cx);
@@ -140,6 +135,111 @@ fn re_enabling_highlights_scans_in_the_background(cx: &mut TestAppContext) {
     assert_eq!(highlights(&workbench, cx), [(1, 0..3)], "the background scan's occurrences are restored");
 }
 
+/// Drive the same foreground snapshot and worker search as the async task, checking every turn.
+fn scan_in_chunks(lines: &[String], word: &str) -> (usize, Vec<(usize, Range<usize>)>) {
+    let mut scan = HighlightScan::new(word.to_string());
+    let mut chunks = 0;
+    loop {
+        let before = (scan.occurrences.line, scan.byte);
+        let last = scan.snapshot(lines);
+        let partial = scan.ends.last().copied().unwrap_or_default() < scan.text.len();
+        assert!(scan.ends.len() + usize::from(partial) <= SCAN_LINES);
+        assert!(scan.text.len() <= SCAN_BYTES);
+        chunks += 1;
+        scan.search();
+        if last || scan.occurrences.done() {
+            return (chunks, scan.occurrences.found);
+        }
+        assert!((scan.occurrences.line, scan.byte) > before, "the next fragment must advance");
+    }
+}
+
+/// Cut at every byte of a match and its neighbours, including inside a UTF-8 character.
+/// A rejected literal still consumes its whole length, even when it overlaps another one.
+#[test]
+fn bounded_snapshots_preserve_long_line_matches_and_word_boundaries() {
+    for (word, sample, starts) in [("über", "über über_x xüber über", vec![0, 18]), ("::", "x::: ::", vec![5]), ("🧭", "🧭 a🧭 🧭_ 🧭", vec![0, 8])] {
+        for cut in 0..=sample.len() {
+            let padding = " ".repeat(SCAN_BYTES - cut);
+            let lines = vec![format!("{padding}{sample} {padding} {word}"), String::new(), word.to_string()];
+            let (chunks, found) = scan_in_chunks(&lines, word);
+            assert!(chunks >= 2);
+            let len = word.chars().count();
+            let mut expected: Vec<(usize, Range<usize>)> = starts.iter().map(|&start| (0, padding.len() + start..padding.len() + start + len)).collect();
+            let column = padding.len() * 2 + sample.chars().count() + 2;
+            expected.extend([(0, column..column + len), (2, 0..len)]);
+            assert_eq!(found, expected, "cut at {cut} in {sample:?}");
+        }
+    }
+}
+
+/// TextModel.findMatches caps the entire query, including when the last accepted match
+/// is in the middle of a line in the second snapshot. No third snapshot is needed.
+#[test]
+fn bounded_snapshots_stop_at_the_first_999_textual_highlights() {
+    let mut lines = vec!["foo".to_string(); SCAN_LINES * 3];
+    lines[SCAN_LINES] = "foo ".repeat(1000);
+    let expected: Vec<_> = (0..SCAN_LINES).map(|line| (line, 0..3)).chain((0..999 - SCAN_LINES).map(|index| (SCAN_LINES, index * 4..index * 4 + 3))).collect();
+    let (chunks, found) = scan_in_chunks(&lines, "foo");
+    assert_eq!(chunks, 2);
+    assert_eq!(found, expected);
+    assert_eq!(crate::editor::word_occurrences(&lines, "foo"), expected);
+}
+
+/// Stop after the first foreground turn, before the worker hands its buffer back.
+fn start_uncached_scan(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> usize {
+    set_occurrences(workbench, cx, "off");
+    run(workbench, cx, "cursorDown");
+    let before = HIGHLIGHT_SNAPSHOTS.get();
+    set_occurrences(workbench, cx, "singleFile");
+    workbench.update_in(cx, |workbench, window, cx| workbench.refresh_document_highlights(window, cx));
+    assert_eq!(HIGHLIGHT_SNAPSHOTS.get(), before, "render copies no text");
+    while HIGHLIGHT_SNAPSHOTS.get() == before {
+        assert!(cx.executor().tick(), "the first snapshot is queued");
+    }
+    assert_eq!(HIGHLIGHT_SNAPSHOTS.get(), before + 1, "one snapshot per foreground turn");
+    assert!(highlights(workbench, cx).is_empty(), "a partial result is never published");
+    HIGHLIGHT_SNAPSHOTS.get()
+}
+
+#[gpui::test]
+fn turning_highlights_off_between_snapshots_cancels_the_remaining_scan(cx: &mut TestAppContext) {
+    let text = format!("\nfoo\n{}foo", "\n".repeat(SCAN_LINES));
+    let (workbench, cx, _receiver, _) = open(cx, "highlights-cancel-snapshot", &text);
+    let first = start_uncached_scan(&workbench, cx);
+    set_occurrences(&workbench, cx, "off");
+    assert!(workbench.read_with(cx, |workbench, _| workbench.document_highlights.textual.is_empty()));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(HIGHLIGHT_SNAPSHOTS.get(), first, "a cancelled scan copies no more text");
+    assert!(highlights(&workbench, cx).is_empty());
+
+    set_occurrences(&workbench, cx, "singleFile");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(HIGHLIGHT_SNAPSHOTS.get(), first + 2, "the new scan needs both snapshots");
+    assert_eq!(highlights(&workbench, cx), [(1, 0..3), (SCAN_LINES + 2, 0..3)]);
+}
+
+#[gpui::test]
+fn an_edit_between_snapshots_cancels_a_scan_even_when_the_word_stays_the_same(cx: &mut TestAppContext) {
+    let text = format!("\nfoo\n{}foo", "\n".repeat(SCAN_LINES));
+    let (workbench, cx, _receiver, _) = open(cx, "highlights-edit-snapshot", &text);
+    let first = start_uncached_scan(&workbench, cx);
+    workbench.update(cx, |workbench, _| {
+        let editor = workbench.editors.active_mut().unwrap();
+        editor.type_text(" ").expect("the word moves one column to the right");
+        assert_eq!(editor.highlight_word().as_deref(), Some("foo"));
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(HIGHLIGHT_SNAPSHOTS.get(), first, "the next snapshot would mix two versions");
+    assert!(highlights(&workbench, cx).is_empty());
+}
+
 /// Turning `editor.occurrencesHighlight` off clears an inactive group showing another file too, not only the
 /// active editor's model: the same-model share never reaches it. Turning it back on restores that group's
 /// highlights at the setting change, before the group is activated or its cursor moves.
@@ -153,18 +253,10 @@ fn occurrences_highlight_off_clears_an_inactive_group_showing_another_file(cx: &
     cx.run_until_parked();
     let shown = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|editor| editor.highlights.len()).collect::<Vec<_>>());
     assert!(shown(cx).contains(&3), "the inactive group still shows the first file's occurrences: {:?}", shown(cx));
-    fn set(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, value: &str) {
-        let value = json!(value);
-        workbench.update(cx, |workbench, cx| {
-            let before = workbench.model_creation_options();
-            let change = workbench.settings.lock().unwrap().update_value("editor.occurrencesHighlight", Some(&value), config::service::Target::User, None, &[]).unwrap();
-            workbench.configuration_changed(&change, before, cx);
-        });
-    }
-    set(&workbench, cx, "off");
+    set_occurrences(&workbench, cx, "off");
     run(&workbench, cx, "cursorDown");
     assert!(shown(cx).iter().all(|count| *count == 0), "no group keeps highlights while off: {:?}", shown(cx));
-    set(&workbench, cx, "singleFile");
+    set_occurrences(&workbench, cx, "singleFile");
     cx.run_until_parked();
     // The inactive editor itself, not the pinned copy of its file hidden in the active group.
     let restored = workbench.read_with(cx, |workbench, _| workbench.editors.other_groups.iter().flat_map(|group| &group.editors).find(|editor| editor.model_id == inactive).map(|editor| editor.highlights.len()));

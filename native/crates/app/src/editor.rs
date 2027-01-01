@@ -599,31 +599,83 @@ thread_local! {
 pub fn word_occurrences(lines: &[String], word: &str) -> Vec<(usize, Range<usize>)> {
     #[cfg(test)]
     OCCURRENCE_SCANS.with(|scans| scans.set(scans.get() + 1));
-    let mut found = Vec::new();
-    if word.is_empty() {
-        return found;
+    let mut scan = WordOccurrences::new(word);
+    for line in lines {
+        if scan.done() {
+            break;
+        }
+        scan.scan_line(line, true);
     }
-    let word_chars = word.chars().count();
-    for (line_index, line) in lines.iter().enumerate() {
-        // The byte the char columns are counted to, and its char column.
-        let (mut counted, mut column) = (0, 0);
+    scan.found
+}
+
+/// The same literal search over borrowed lines and background snapshots. A snapshot can end
+/// inside a line, so the next fragment needs the char column and the left word boundary.
+pub(crate) struct WordOccurrences<W> {
+    pub(crate) word: W,
+    word_chars: usize,
+    pub(crate) line: usize,
+    column: usize,
+    after_word_char: bool,
+    pub(crate) found: Vec<(usize, Range<usize>)>,
+}
+
+impl<W: AsRef<str>> WordOccurrences<W> {
+    pub(crate) fn new(word: W) -> Self {
+        let word_chars = word.as_ref().chars().count();
+        Self { word, word_chars, line: 0, column: 0, after_word_char: false, found: Vec::new() }
+    }
+
+    pub(crate) fn done(&self) -> bool {
+        // textualHighlightProvider.ts calls TextModel.findMatches with its default limit.
+        const LIMIT_FIND_COUNT: usize = 999;
+        self.word_chars == 0 || self.found.len() == LIMIT_FIND_COUNT
+    }
+
+    /// Returns how many bytes to advance. On a partial line leave any possible match at the
+    /// end for the next fragment, including a complete match that needs its right neighbour.
+    pub(crate) fn scan_line(&mut self, line: &str, complete: bool) -> usize {
+        if self.done() {
+            return line.len();
+        }
+        let word = self.word.as_ref();
+        let mut counted = 0;
         let mut from = 0;
         while let Some(offset) = line[from..].find(word) {
+            let start = from + offset;
+            let end = start + word.len();
+            if !complete && end == line.len() {
+                break;
+            }
             #[cfg(test)]
             OCCURRENCE_VISITS.with(|visits| visits.set(visits.get() + 1));
-            let start = from + offset;
             // textModelSearch.ts `Searcher.next`: the next search starts where this match ends, also when the match
             // is rejected, so a long run of the word's chars is read once.
-            from = start + word.len();
-            let bounded = line[..start].chars().next_back().is_none_or(|c| !is_word_char(c)) && line[from..].chars().next().is_none_or(|c| !is_word_char(c));
-            if bounded {
-                column += line[counted..start].chars().count();
+            from = end;
+            let left = line[..start].chars().next_back().map_or(self.after_word_char, is_word_char);
+            if !left && line[end..].chars().next().is_none_or(|c| !is_word_char(c)) {
+                self.column += line[counted..start].chars().count();
                 counted = start;
-                found.push((line_index, column..column + word_chars));
+                self.found.push((self.line, self.column..self.column + self.word_chars));
+                if self.done() {
+                    return line.len();
+                }
             }
         }
+        if complete {
+            self.line += 1;
+            self.column = 0;
+            self.after_word_char = false;
+            return line.len();
+        }
+        // Never restart inside a match we already consumed, even a rejected one.
+        let consumed = from.max(line.ceil_char_boundary(line.len().saturating_sub(word.len())));
+        if consumed > 0 {
+            self.column += line[counted..consumed].chars().count();
+            self.after_word_char = line[..consumed].chars().next_back().is_some_and(is_word_char);
+        }
+        consumed
     }
-    found
 }
 
 /// viewLineRenderer.ts: a line longer than `stopRenderingLineAfter` chars draws that many, then a "Show more"
@@ -1071,8 +1123,12 @@ pub struct GroupState {
 }
 
 impl GroupState {
+    pub fn active_tab_id(&self) -> Option<u32> {
+        self.recent.first().copied()
+    }
+
     pub fn active_index(&self) -> Option<usize> {
-        let id = *self.recent.first()?;
+        let id = self.active_tab_id()?;
         self.editors.iter().position(|editor| editor.model_id == id)
     }
 }
@@ -1660,6 +1716,20 @@ impl EditorGroup {
         std::iter::once(self.id).chain(self.group_mru.iter().copied()).filter(|id| !is_panel_group(*id) && !self.is_side_group(*id)).collect()
     }
 
+    /// Undo temporary group activations without reactivating every editor. As in editorPart.ts
+    /// `getGroups(MOST_RECENTLY_ACTIVE)`, groups never activated by the user follow in creation order.
+    pub(crate) fn restore_group_order(&mut self, previous: &[u32]) {
+        let mut restored = 0;
+        for &group in previous {
+            if group != self.id && let Some(offset) = self.group_mru[restored..].iter().position(|id| *id == group) {
+                self.group_mru.swap(restored, restored + offset);
+                restored += 1;
+            }
+        }
+        // Group ids increase as groups are added, including the intermediate columns of a distant open.
+        self.group_mru[restored..].sort_unstable();
+    }
+
     /// Whether `id` is the group of a side by side editor's secondary side.
     pub fn is_side_group(&self, id: u32) -> bool {
         self.side_by_sides.values().any(|group| *group == id)
@@ -1728,8 +1798,14 @@ impl EditorGroup {
 
     /// Makes group `id` the active one (`activateGroup`); its editor follows what other groups did to its model.
     pub fn activate_group(&mut self, id: u32) {
+        self.swap_group(id, 0);
+    }
+
+    /// Put the leaving group at `previous_rank` in the inactive groups' MRU and return the incoming group's
+    /// old rank. A temporary swap can then put it back without copying the MRU on each frame.
+    pub(crate) fn swap_group(&mut self, id: u32, previous_rank: usize) -> usize {
         if id == self.id {
-            return;
+            return 0;
         }
         let index = self.other_groups.iter().position(|group| group.id == id).expect("activating an open group");
         let mut group = self.other_groups.remove(index);
@@ -1742,11 +1818,15 @@ impl EditorGroup {
         std::mem::swap(&mut self.diff_part_width, &mut group.diff_part_width);
         std::mem::swap(&mut self.diff_split_ratio, &mut group.diff_split_ratio);
         self.other_groups.push(group);
-        self.group_mru.retain(|group| *group != id);
-        self.group_mru.insert(0, previous);
+        let rank = self.group_mru.iter().position(|group| *group == id).unwrap_or(self.group_mru.len());
+        if rank < self.group_mru.len() {
+            self.group_mru.remove(rank);
+        }
+        self.group_mru.insert(previous_rank.min(self.group_mru.len()), previous);
         if let Some(editor) = self.active_mut() {
             editor.sync_with_model();
         }
+        rank
     }
 
     /// Whether the part has more than one editor group.
@@ -2429,6 +2509,15 @@ mod tests {
     fn finds_whole_word_occurrences() {
         let text = lines("Port port Port.\nexport Port");
         assert_eq!(word_occurrences(&text, "Port"), [(0, 0..4), (0, 10..14), (1, 7..11)]);
+    }
+
+    #[test]
+    fn word_occurrences_stop_searching_at_the_model_limit() {
+        let text = vec!["xfoo".to_string(), "foo ".repeat(1200)];
+        let before = OCCURRENCE_VISITS.get();
+        let found = word_occurrences(&text, "foo");
+        assert_eq!(found.len(), 999);
+        assert_eq!(OCCURRENCE_VISITS.get() - before, 1000, "one rejected match and 999 whole words");
     }
 
     /// The occurrences are char ranges: multi-byte chars before and inside a match count once, and a match touching a

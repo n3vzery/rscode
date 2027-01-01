@@ -6,7 +6,6 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Weak;
-use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::{AppContext, Context, Rgba, Task, Window};
@@ -14,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::Workbench;
 use crate::commands::Outcome;
-use crate::editor::{OpenEditor, Position, Reveal, Selection, SharedModel, TextModel, VerticalReveal, char_column, utf16_column};
+use crate::editor::{OpenEditor, Position, Reveal, Selection, SharedModel, TextModel, VerticalReveal, WordOccurrences, char_column, utf16_column};
 use crate::language_features::Candidate;
 use crate::workbench::editor_options::{OCCURRENCES_HIGHLIGHT, OCCURRENCES_HIGHLIGHT_FROM_ALL_PROVIDERS};
 use crate::workbench::model_events::Cursor;
@@ -24,6 +23,69 @@ const TEXT: u64 = 0;
 const WRITE: u64 = 2;
 
 type Answer = Result<Result<Value, Value>, oneshot::Canceled>;
+
+const SCAN_LINES: usize = 512;
+const SCAN_BYTES: usize = 64 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static HIGHLIGHT_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One reusable transfer buffer per scan. Only the worker searches it. The next snapshot
+/// starts at the first unconsumed byte, so even one very long line fits in bounded steps.
+struct HighlightScan {
+    occurrences: WordOccurrences<String>,
+    byte: usize,
+    text: String,
+    ends: Vec<usize>,
+}
+
+impl HighlightScan {
+    fn new(word: String) -> Self {
+        // pattern_word_at_byte searches at most 1000 chars. Even with the overlap and
+        // a four-byte neighbour, a fragment always advances on a long line.
+        debug_assert!(word.len() + 4 <= SCAN_BYTES);
+        Self { occurrences: WordOccurrences::new(word), byte: 0, text: String::new(), ends: Vec::new() }
+    }
+
+    /// Copies complete lines and possibly a prefix of one more. Returns true at EOF.
+    fn snapshot(&mut self, lines: &[String]) -> bool {
+        #[cfg(test)]
+        HIGHLIGHT_SNAPSHOTS.set(HIGHLIGHT_SNAPSHOTS.get() + 1);
+        self.text.clear();
+        self.ends.clear();
+        let lines = &lines[self.occurrences.line..];
+        let mut byte = self.byte;
+        for line in lines.iter().take(SCAN_LINES) {
+            let rest = &line[byte..];
+            let available = SCAN_BYTES - self.text.len();
+            if rest.len() > available {
+                self.text.push_str(&rest[..rest.floor_char_boundary(available)]);
+                return false;
+            }
+            self.text.push_str(rest);
+            self.ends.push(self.text.len());
+            byte = 0;
+        }
+        self.ends.len() == lines.len()
+    }
+
+    fn search(&mut self) {
+        let mut start = 0;
+        for &end in &self.ends {
+            self.occurrences.scan_line(&self.text[start..end], true);
+            if self.occurrences.done() {
+                return;
+            }
+            self.byte = 0;
+            start = end;
+        }
+        if start < self.text.len() {
+            self.byte += self.occurrences.scan_line(&self.text[start..], false);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DocumentHighlights {
@@ -301,6 +363,7 @@ impl Workbench {
             .filter(|editor| self.editor_option(editor, &OCCURRENCES_HIGHLIGHT) == "off")
             .map(|editor| editor.model_id)
             .collect();
+        self.document_highlights.textual.retain(|(id, _, _)| !values.contains(id));
         for id in values {
             let editor = match self.editors.code_editor_mut(id) {
                 Some(editor) => Some(editor),
@@ -492,48 +555,52 @@ impl Workbench {
         }
     }
 
-    /// Refreshes one editor's textual highlights without scanning its whole document on the main
-    /// thread: the cached query and the `off` gate settle at once, and an uncached scan snapshots
-    /// the lines in bounded chunks outside the render that asked for it (yielding between chunks,
-    /// so no frame copies the whole document), scans the snapshot on the background executor, and
-    /// is applied only while the editor still shows the same model at the same version with the
-    /// same word at its cursor, so a cursor move, an edit, a model switch or turning `off`
-    /// meanwhile drops the stale result.
+    /// Cache hits and the `off` gate settle at once. Each foreground turn copies at most one
+    /// chunk, then waits for the worker to return its buffer before taking another. Dropping
+    /// the task cancels the rest of the scan, including any pending publication.
     fn refresh_highlights_in_background(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.document_highlights.textual.retain(|(editor, _, _)| *editor != id);
         let Some(editor) = self.highlights_editor_mut(id) else { return };
-        let model = std::rc::Rc::downgrade(&editor.model);
         let Some((version, word)) = editor.refresh_highlights_pending() else { return };
-        let scanned_model = model.clone();
+        let mut selection = editor.selection();
+        let model = std::rc::Rc::downgrade(&editor.model);
         let entry_model = model.clone();
-        let scanned_word = word.clone();
         let task = cx.spawn(async move |workbench, cx| {
-            let mut lines: Vec<String> = Vec::new();
+            let mut scan = HighlightScan::new(word);
             loop {
-                let start = lines.len();
-                let chunk = workbench.update(cx, |workbench, _| {
+                let Ok(Some(last)) = workbench.read_with(cx, |workbench, _| {
                     let editor = workbench.editors.editor_by_id(id).or_else(|| workbench.editors.other_groups.iter().flat_map(|group| &group.editors).find(|editor| editor.model_id == id))?;
-                    if editor.text_model().version_id != version || editor.highlight_word().as_deref() != Some(&word) || !scanned_model.upgrade().is_some_and(|model| std::rc::Rc::ptr_eq(&model, &editor.model)) {
+                    if editor.occurrences_highlight_off || model.as_ptr() != std::rc::Rc::as_ptr(&editor.model) || editor.text_model().version_id != version {
                         return None;
                     }
-                    let document = editor.document();
-                    let end = (start + 512).min(document.lines.len());
-                    Some((document.lines[start..end].to_vec(), end == document.lines.len()))
-                });
-                match chunk {
-                    Ok(Some((chunk, done))) => {
-                        lines.extend(chunk);
-                        if done {
-                            break;
+                    // Finding a word far into a long line can walk its prefix. Repeat it only
+                    // when the cursor moved, then validate the word again at publication.
+                    if editor.selection() != selection {
+                        if editor.highlight_word().as_deref() != Some(scan.occurrences.word.as_str()) {
+                            return None;
                         }
+                        selection = editor.selection();
                     }
-                    _ => return,
+                    let document = editor.document();
+                    if document.too_large_for_tokenization {
+                        return None;
+                    }
+                    Some(scan.snapshot(&document.lines))
+                }) else { return };
+                scan = cx
+                    .background_spawn(async move {
+                        scan.search();
+                        scan
+                    })
+                    .await;
+                if last || scan.occurrences.done() {
+                    break;
                 }
-                cx.background_executor().timer(Duration::ZERO).await;
+                super::editor_view::between_background_steps(cx).await;
             }
-            let found = cx.background_spawn(async move { crate::editor::word_occurrences(&lines, &scanned_word) }).await;
-            let _ = workbench.update(cx, |workbench, cx| workbench.textual_highlights_scanned(id, model, version, word, found, cx));
+            let result = scan.occurrences;
+            let _ = workbench.update(cx, |workbench, cx| workbench.textual_highlights_scanned(id, model, version, result.word, result.found, cx));
         });
-        self.document_highlights.textual.retain(|(editor, _, _)| *editor != id);
         self.document_highlights.textual.push((id, entry_model, task));
     }
 
