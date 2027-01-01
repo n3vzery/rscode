@@ -22,6 +22,19 @@ fn highlights(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestCont
     workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().highlights.clone())
 }
 
+/// `open` loads no language extensions. Without an association, b.md is also plaintext,
+/// so the first file's provider is asked again and a Markdown override never applies.
+fn open_markdown(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, dir: &Path) {
+    let path = dir.join("b.md");
+    std::fs::write(&path, "baz\nbaz\n").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("files.associations", json!({ "*.md": "markdown" }));
+        workbench.open_file(path, true, window, cx);
+        assert_eq!(workbench.editors.active().unwrap().document().language_id, "markdown");
+    });
+    cx.run_until_parked();
+}
+
 /// wordHighlighter.ts `_run` without text focus and without a query: a cursor moved from elsewhere (the Outline, a
 /// tree) highlights nothing; with the focus back the word under it is highlighted.
 #[gpui::test]
@@ -272,9 +285,7 @@ fn abandoning_a_pending_query_reconciles_the_inactive_split(cx: &mut TestAppCont
     assert_eq!(pending.len(), 1, "the move outside the ranges starts a new provider query");
     let shown = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|editor| editor.highlights.len()).collect::<Vec<_>>());
     assert_eq!(shown, [0, 2], "the split keeps the published marks while the query runs: {shown:?}");
-    std::fs::write(dir.join("b.md"), "baz\nbaz\n").unwrap();
-    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("b.md"), true, window, cx));
-    cx.run_until_parked();
+    open_markdown(&workbench, cx, &dir);
     assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 0..3)], "the new file highlights its word");
     let split = workbench.read_with(cx, |workbench, _| workbench.editors.other_groups.iter().flat_map(|group| &group.editors).next().map(|editor| editor.highlights.clone()));
     assert_eq!(split, Some(vec![(0, 0..3), (1, 4..7), (2, 0..3)]), "the split highlights its own word again, not the abandoned query's marks");
@@ -293,9 +304,7 @@ fn switching_after_a_settled_answer_reconciles_the_inactive_split(cx: &mut TestA
     answer(&receiver, "$provideDocumentHighlights", json!([{ "range": range(1, 1, 4), "kind": 2 }, { "range": range(3, 1, 4), "kind": 1 }]), cx);
     let shown = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|editor| editor.highlights.len()).collect::<Vec<_>>());
     assert_eq!(shown, [2, 2], "the settled answer is published into both groups: {shown:?}");
-    std::fs::write(dir.join("b.md"), "baz\nbaz\n").unwrap();
-    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("b.md"), true, window, cx));
-    cx.run_until_parked();
+    open_markdown(&workbench, cx, &dir);
     assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 0..3)], "the new file highlights its word");
     let split = workbench.read_with(cx, |workbench, _| workbench.editors.other_groups.iter().flat_map(|group| &group.editors).next().map(|editor| editor.highlights.clone()));
     assert_eq!(split, Some(vec![(0, 0..3), (1, 4..7), (2, 0..3)]), "the split highlights its own word again, not the settled answer's marks");
@@ -322,9 +331,8 @@ fn switching_to_an_off_file_reconciles_the_abandoned_split(cx: &mut TestAppConte
     assert_eq!(pending.len(), 1, "the move outside the ranges starts a new provider query");
     let shown = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|editor| editor.highlights.len()).collect::<Vec<_>>());
     assert_eq!(shown, [0, 2], "the split keeps the published marks while the query runs: {shown:?}");
-    std::fs::write(dir.join("b.md"), "baz\nbaz\n").unwrap();
-    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("b.md"), true, window, cx));
-    cx.run_until_parked();
+    open_markdown(&workbench, cx, &dir);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().occurrences_highlight_off));
     assert!(highlights(&workbench, cx).is_empty(), "the off file highlights nothing");
     let split = workbench.read_with(cx, |workbench, _| workbench.editors.other_groups.iter().flat_map(|group| &group.editors).next().map(|editor| editor.highlights.clone()));
     assert_eq!(split, Some(vec![(0, 0..3), (1, 4..7), (2, 0..3)]), "the split highlights its own word again, not the abandoned query's marks");
@@ -474,6 +482,58 @@ fn a_second_focus_return_after_a_null_answer_asks_nothing(cx: &mut TestAppContex
     assert_eq!(receiver.try_iter().filter(|message| message.method == "$provideDocumentHighlights").count(), 1, "the genuine return asks the providers again");
 }
 
+/// The first close restores focus immediately. A second close hands focus straight to
+/// another picker, so only its own 50 ms timer should restore the textual highlights.
+#[gpui::test]
+fn a_delayed_focus_return_without_a_provider_waits_for_its_own_timer(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver, _) = open(cx, "highlights-focus-timers", "foo\nfoo\n");
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.explorer.focus, cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.editor_text_focus_returned(cx);
+        window.focus(&workbench.editor_focus, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 0..3)]);
+    cx.executor().advance_clock(Duration::from_millis(25));
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.explorer.focus, cx));
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| workbench.editor_text_focus_returned(cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(49));
+    cx.run_until_parked();
+    assert!(highlights(&workbench, cx).is_empty(), "the first return was already handled");
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 0..3)], "the delayed query survives the unfocused render");
+}
+
+#[gpui::test]
+fn a_delayed_focus_return_skips_a_replaced_peek_model(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver, dir) = open(cx, "highlights-focus-peek", "foo\n");
+    open_markdown(&workbench, cx, &dir);
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.explorer.focus, cx));
+    cx.run_until_parked();
+    let generation = workbench.update(cx, |workbench, cx| {
+        let peek = &mut workbench.editors.show_in_peek_editor(crate::editor::PeekOwner::References, "file", &dir.join("a.txt"), || unreachable!()).editor;
+        peek.occurrences_highlight_off = false;
+        let at = (peek.model_id, peek.text_model().version_id);
+        workbench.editors.drawn = Some(at.0);
+        workbench.editor_text_focus_returned(cx);
+        let peek = &mut workbench.editors.show_in_peek_editor(crate::editor::PeekOwner::References, "file", &dir.join("b.md"), || unreachable!()).editor;
+        peek.occurrences_highlight_off = false;
+        assert_eq!((peek.model_id, peek.text_model().version_id), at);
+        workbench.occurrences_highlight_return_generation()
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, _| {
+        assert_eq!(workbench.occurrences_highlight_return_generation(), generation);
+        assert!(workbench.editors.peek_editor(crate::editor::PeekOwner::References).unwrap().highlights.is_empty());
+        workbench.editors.drawn = None;
+    });
+}
 
 /// The delayed entry point itself (`editor_text_focus_returned`): it captures the return generation
 /// when scheduled, the focus listener runs the query and its null answer settles inside the 50 ms
@@ -557,6 +617,42 @@ fn a_reply_for_the_previous_peek_file_writes_nothing_into_the_new_one(cx: &mut T
     });
 }
 
+/// A peek can change models between scheduling a scan and the render that retires the old
+/// provider. Both files have the same word, version and cursor under the same editor id.
+#[gpui::test]
+fn a_new_peek_scan_can_publish_before_the_model_switch_renders(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver, dir) = open(cx, "highlights-peek-scan", "baz\n");
+    open_markdown(&workbench, cx, &dir);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.language_features.register(REGISTER, vec![json!(9), json!("plaintext")]);
+        let peek = &mut workbench.editors.show_in_peek_editor(crate::editor::PeekOwner::References, "file", &dir.join("a.txt"), || unreachable!()).editor;
+        peek.occurrences_highlight_off = false;
+        peek.refresh_highlights();
+        let previous = std::rc::Rc::downgrade(&peek.model);
+        workbench.editors.drawn = Some(peek.model_id);
+        workbench.run_document_highlights(window, cx);
+        assert!(workbench.document_highlights._request.is_some());
+
+        let peek = &mut workbench.editors.show_in_peek_editor(crate::editor::PeekOwner::References, "file", &dir.join("b.md"), || unreachable!()).editor;
+        peek.occurrences_highlight_off = false;
+        let (id, version, model) = (peek.model_id, peek.text_model().version_id, std::rc::Rc::downgrade(&peek.model));
+        let key = Some((id, version, peek.selection().head));
+        assert_eq!(workbench.document_highlights.key, key);
+        workbench.refresh_highlights_in_background(id, cx);
+        workbench.textual_highlights_scanned(id, previous, version, "baz".into(), vec![(0, 0..3)], cx);
+        assert_eq!(workbench.document_highlights.textual.len(), 1, "the old scan cannot cancel its replacement");
+        assert!(workbench.editors.active().unwrap().highlights.is_empty());
+        workbench.textual_highlights_scanned(id, model, version, "baz".into(), vec![(0, 0..3), (1, 0..3)], cx);
+        assert_eq!(workbench.editors.active().unwrap().highlights, [(0, 0..3), (1, 0..3)]);
+        assert_eq!(workbench.document_highlights.key, key, "the render still needs the old query to reconcile its editors");
+        assert!(workbench.document_highlights._request.is_some());
+        workbench.refresh_document_highlights(window, cx);
+        assert!(workbench.document_highlights._request.is_none());
+        assert_eq!(workbench.editors.active().unwrap().highlights, [(0, 0..3), (1, 0..3)]);
+        workbench.editors.drawn = None;
+    });
+}
+
 /// The stored provider ranges belong to the model they were answered for: switching to another file
 /// whose cursor lies inside those coordinates does not write them into the new file.
 #[gpui::test]
@@ -566,9 +662,7 @@ fn switching_the_model_does_not_write_the_old_ranges_into_the_new_file(cx: &mut 
     run(&workbench, cx, "cursorDown");
     answer(&receiver, "$provideDocumentHighlights", json!([{ "range": range(1, 1, 4), "kind": 2 }, { "range": range(3, 1, 4), "kind": 1 }]), cx);
     assert_eq!(highlights(&workbench, cx), [(0, 0..3), (2, 0..3)]);
-    std::fs::write(dir.join("b.md"), "baz\nbaz\n").unwrap();
-    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("b.md"), true, window, cx));
-    cx.run_until_parked();
+    open_markdown(&workbench, cx, &dir);
     assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 0..3)], "the new file shows its own occurrences, not the old file's ranges");
 }
 
@@ -825,6 +919,28 @@ fn a_scan_landing_after_an_empty_answer_restores_nothing(cx: &mut TestAppContext
     });
 }
 
+/// An explicit empty answer for one cursor cannot suppress a scan for a different cursor
+/// in another editor of that model, even before the next render updates the query.
+#[gpui::test]
+fn a_split_scan_before_the_takeover_render_ignores_the_previous_empty_answer(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "highlights-split-scan", "foo\nbar foo\nfoo\n");
+    run(&workbench, cx, "workbench.action.splitEditorRight");
+    workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
+    run(&workbench, cx, "cursorDown");
+    answer_each(&receiver, vec![json!([])], cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.activate_group(workbench.editors.other_groups[0].id);
+        let editor = workbench.editors.active().unwrap();
+        assert!(editor.highlights.is_empty());
+        let (id, version, model) = (editor.model_id, editor.text_model().version_id, std::rc::Rc::downgrade(&editor.model));
+        workbench.textual_highlights_scanned(id, model, version, "foo".into(), vec![(0, 0..3), (1, 4..7), (2, 0..3)], cx);
+        assert_eq!(workbench.editors.active().unwrap().highlights, [(0, 0..3), (1, 4..7), (2, 0..3)]);
+    });
+    cx.run_until_parked();
+    answer_each(&receiver, vec![Value::Null], cx);
+    assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 4..7), (2, 0..3)]);
+}
+
 #[gpui::test]
 fn a_split_taking_over_without_a_provider_refreshes_its_own_word(cx: &mut TestAppContext) {
     let (workbench, cx, _receiver, _) = open(cx, "highlights-local-takeover", "foo\nbar foo\n\nfoo\n");
@@ -891,9 +1007,7 @@ fn a_setting_change_keeps_the_publication_for_the_switch(cx: &mut TestAppContext
         workbench.configuration_changed(&change, before, cx);
     });
     cx.run_until_parked();
-    std::fs::write(dir.join("b.md"), "baz\nbaz\n").unwrap();
-    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("b.md"), true, window, cx));
-    cx.run_until_parked();
+    open_markdown(&workbench, cx, &dir);
     let split = workbench.read_with(cx, |workbench, _| workbench.editors.other_groups.iter().flat_map(|group| &group.editors).next().map(|editor| editor.highlights.clone()));
     assert_eq!(split, Some(vec![(0, 0..3), (1, 4..7), (2, 0..3)]), "the split highlights its own word again after the setting change and switch");
 }

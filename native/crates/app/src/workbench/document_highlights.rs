@@ -90,6 +90,15 @@ enum ProviderAnswer {
     Provided,
 }
 
+impl DocumentHighlights {
+    /// A scan or a focus event can precede the render that notices a new model or active split.
+    /// A peek editor keeps its id across models, and splits share a model but have separate cursors.
+    fn matches_query(&self, editor: &OpenEditor) -> bool {
+        self.key == Some((editor.model_id, editor.text_model().version_id, editor.selection().head))
+            && self.model.as_ref().and_then(Weak::upgrade).is_some_and(|model| std::rc::Rc::ptr_eq(&model, &editor.model))
+    }
+}
+
 impl Workbench {
     pub(super) fn register_document_highlight_commands(&mut self) {
         // `WordHighlightNavigationAction` (F7 and Shift+F7), whose precondition `hasWordHighlights` holds while the
@@ -333,10 +342,13 @@ impl Workbench {
     /// query it started settled meanwhile and the cursor moved. Otherwise this is the only report of the
     /// return and it runs as the listener's would.
     pub(super) fn occurrences_highlight_delayed_focus_returned(&mut self, generation: u64) -> bool {
-        if generation != self.document_highlights.return_generation {
+        if generation != self.document_highlights.return_generation || !self.occurrences_highlight_focus_returned() {
             return false;
         }
-        self.occurrences_highlight_focus_returned()
+        // The picked command can already have opened another picker. This query came from the
+        // editor's brief focus return, so `_run` must keep it even without text focus now.
+        self.document_highlights.has_query = true;
+        true
     }
 
     /// wordHighlighter.ts `onDidFocusEditorText`: the query runs from the selection again. An unfocused render
@@ -364,7 +376,7 @@ impl Workbench {
         }
         self.document_highlights.returned = Some((std::rc::Rc::downgrade(&model), current));
         self.document_highlights.return_generation += 1;
-        let pending = self.document_highlights._request.is_some() && self.document_highlights.key == Some(current);
+        let pending = self.document_highlights._request.is_some() && self.document_highlights.matches_query(editor);
         if pending {
             return false;
         }
@@ -537,26 +549,24 @@ impl Workbench {
     }
 
     fn textual_highlights_scanned(&mut self, id: u32, model: Weak<RefCell<TextModel>>, version: u32, word: String, found: Vec<(usize, Range<usize>)>, cx: &mut Context<Self>) {
-        self.document_highlights.textual.retain(|(editor, _, _)| *editor != id);
-        let active = self.editors.active().is_some_and(|editor| editor.model_id == id);
-        // A running query, its settled ranges, or its explicit empty answer own the display: the
-        // scan fills the textual cache only, it does not overwrite the provider's marks or the
-        // empty display an explicit empty answer left.
-        let provider_owns = active && (self.document_highlights._request.is_some() || !self.document_highlights.ranges.is_empty() || self.document_highlights.provider_answer == ProviderAnswer::Provided);
-        let key = self.document_highlights.key;
+        let queried = self.editors.active().is_some_and(|editor| editor.model_id == id && self.document_highlights.matches_query(editor));
+        let provider_owns = queried && (self.document_highlights._request.is_some() || self.document_highlights.provider_answer == ProviderAnswer::Provided);
         let Some(editor) = self.highlights_editor_mut(id) else { return };
         if editor.text_model().version_id != version || editor.highlight_word().as_deref() != Some(&word) || !model.upgrade().is_some_and(|model| std::rc::Rc::ptr_eq(&model, &editor.model)) {
             return;
         }
         if provider_owns {
-            // A provider query owns the active display (running, or settled into the stored ranges):
-            // the scan only fills the textual cache, it does not overwrite the provider's marks.
+            // A pending request or a provided list (even an empty one) owns this query's display.
             editor.cache_word_query(version, word, found);
+        } else {
+            editor.apply_word_query(version, word, found);
+        }
+        // A stale callback must not remove the replacement scan for an editor that changed files.
+        self.document_highlights.textual.retain(|(editor, scanned, _)| *editor != id || !scanned.ptr_eq(&model));
+        if provider_owns {
             return;
         }
-        editor.apply_word_query(version, word, found);
-        let drop_key = active && key == Some((id, version, editor.selection().head));
-        if drop_key && self.document_highlights.provider_answer == ProviderAnswer::Unanswered {
+        if queried && self.document_highlights.provider_answer == ProviderAnswer::Unanswered {
             // The render that scheduled the scan stored the query key and found no highlights to
             // query the providers with: drop it so the next render asks them, taking these textual
             // occurrences as the fallback a declined answer restores.
@@ -570,13 +580,13 @@ impl Workbench {
     /// embedded editor of the file among them, and so does the same file's editor in an inactive group, which
     /// would otherwise keep stale highlights when the setting turns `off`.
     fn share_highlights_with_model_editors(&mut self) {
+        let Some(active) = self.editors.active() else { return };
         // While a provider query runs the active editor's highlights are taken, a temporary empty state:
         // sharing it would strip an enabled split of its own textual fallback, which nothing restores if the
         // active editor switches away before the answer. The answer changes the generation and shares then.
-        if self.document_highlights._request.is_some() {
+        if self.document_highlights._request.is_some() && self.document_highlights.matches_query(active) {
             return;
         }
-        let Some(active) = self.editors.active() else { return };
         let off = active.occurrences_highlight_off;
         let model = active.model.clone();
         let key = (active.model_id, active.text_model().version_id, off, active.highlights_generation);
@@ -715,14 +725,12 @@ impl Workbench {
         }
         let position = json!({ "lineNumber": head.line + 1, "column": utf16_column(&editor.document().lines[head.line], head.column) + 1 });
         let Some(request) = self.occurrences_at_position(editor, position) else {
-            // No provider serves the model: the query state resets, the settings cache, the model,
-            // the publication and the background textual scans stay.
-            let off = self.document_highlights.off.take();
-            let shared = self.document_highlights.shared.take();
-            let model = self.document_highlights.model.take();
-            let published = self.document_highlights.published.take();
-            let textual = std::mem::take(&mut self.document_highlights.textual);
-            self.document_highlights = DocumentHighlights { off, shared, model, published, textual, ..DocumentHighlights::default() };
+            // Retire only the provider query. Resetting the focus generation here would let an
+            // earlier quick input's timer replay a return the focus listener already handled.
+            self.document_highlights.key = None;
+            self.document_highlights.ranges.clear();
+            self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
+            self.document_highlights._request = None;
             if takeover {
                 self.refresh_highlights_in_background(id, cx);
             }
@@ -749,19 +757,13 @@ impl Workbench {
     }
 
     fn document_highlights_answered(&mut self, key: Option<(u32, u32, Position)>, model: Weak<RefCell<TextModel>>, highlights: Option<Vec<Value>>, cx: &mut Context<Self>) {
-        // The answer belongs to the model the query was asked for: a peek editor that switched files
-        // before this reply keeps its id, and the new file can share the version and cursor, so the key
-        // alone would accept the old file's ranges into it on either answer path. The render-time model
-        // check runs too late to prevent that write, and when the new file has no provider the wrong
-        // highlights would stay. Nothing is retired here either: the pending state is the render's to
-        // reconcile the abandoned model's editors with, and a newer query's request is left running.
-        let Some(editor) = self.editors.active_mut().filter(|editor| Some((editor.model_id, editor.text_model().version_id, editor.selection().head)) == key && model.upgrade().is_some_and(|model| std::rc::Rc::ptr_eq(&model, &editor.model))) else { return };
-        // The matching request settled, on either answer path: sharing is suppressed only while it runs, so
-        // the pending state clears here or same-model splits keep their previous occurrences for good. A
-        // newer query's request (another key) is left running.
-        if self.document_highlights.key == key {
-            self.document_highlights._request = None;
+        // Check the captured query against both the stored request and the current editor. A
+        // model switch can precede its render, which still needs the old state to reconcile splits.
+        if self.document_highlights.key != key || !self.document_highlights.model.as_ref().is_some_and(|queried| queried.ptr_eq(&model)) {
+            return;
         }
+        let Some(editor) = self.editors.active_mut().filter(|editor| self.document_highlights.matches_query(editor)) else { return };
+        self.document_highlights._request = None;
         if editor.occurrences_highlight_off {
             // `editor.occurrencesHighlight` turned `off` while the query ran: the setting handler already
             // suppressed every editor, and neither answer path writes marks the next render would only

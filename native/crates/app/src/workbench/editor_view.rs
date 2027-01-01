@@ -1917,6 +1917,7 @@ impl Workbench {
     pub(super) fn editor_text_focus_returned(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editors.active() else { return };
         let at = (editor.model_id, editor.text_model().version_id);
+        let model = Rc::downgrade(&editor.model);
         // The focus listener reports the same return at once when GPUI gives the editor the focus: the
         // generation captured here tells the delayed callback that report already ran the query, settled
         // or not, so it repeats nothing.
@@ -1924,15 +1925,16 @@ impl Workbench {
         cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(Duration::from_millis(50)).await;
             let _ = workbench.update(cx, |workbench, cx| {
-                if !workbench.editors.active().is_some_and(|editor| (editor.model_id, editor.text_model().version_id) == at) {
+                let Some(editor) = workbench.editors.active() else { return };
+                if (editor.model_id, editor.text_model().version_id) != at || !model.upgrade().is_some_and(|model| Rc::ptr_eq(&model, &editor.model)) {
                     return;
                 }
                 if workbench.occurrences_highlight_delayed_focus_returned(generation)
                     && let Some(editor) = workbench.editors.active_mut()
                 {
                     editor.refresh_highlights();
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
