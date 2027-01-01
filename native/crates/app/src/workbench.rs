@@ -871,19 +871,16 @@ impl Render for Workbench {
             .child(self.cross_window_drag(cx))
             .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, window, cx| {
                 workbench.keybinding_modifiers_changed(event.modifiers, cx);
-                workbench.keybindings_editor_modifiers_changed(event.modifiers, window, cx);
+                workbench.keybindings_editor_modifiers_changed(event, window, cx);
                 workbench.hover_modifiers_changed(event.modifiers.alt, cx);
                 workbench.terminal_link_modifiers_changed(event.modifiers, cx);
-                workbench.menubar_modifiers_changed(event.modifiers, window, cx);
+                workbench.menubar_modifiers_changed(event, window, cx);
                 workbench.dialog_modifiers_changed(event.modifiers, cx);
                 // The debug toolbar's items swap to their alt commands while Alt is held.
                 if workbench.debug.state() != crate::debug::session::State::Inactive {
                     cx.notify();
                 }
-                if let Some(input) = workbench.quick_inputs.current_mut() {
-                    input.modifiers_changed(event.modifiers);
-                    workbench.flush_quick_input_events(window, cx);
-                }
+                workbench.quick_input_modifiers_changed(event, window, cx);
             }))
             .child(self.aria_live_region())
             .capture_any_mouse_down(cx.listener(|workbench, event: &gpui::MouseDownEvent, window, cx| {
@@ -1381,6 +1378,10 @@ impl Workbench {
         .detach();
         cx.on_release(move |workbench, cx| {
             workbench.release_kwin_blur(&kwin_window, cx);
+            // The image cache outlives a closed or reloaded window.
+            for decoration in std::mem::take(&mut workbench.editors.decoration_types).into_values() {
+                workbench.release_gutter_icons(decoration.gutter_icons, cx);
+            }
             workbench.extension_locks.dispose(cx);
             workbench.flush_environment_collections();
             workbench.store_explorer_view_state();
@@ -1520,6 +1521,9 @@ impl Workbench {
             self.ensure_editor_limit(Some(opened), cx);
         }
         self.editors.columns = if self.editors.has_several_groups() { self.groups_in_grid_order() } else { Vec::new() };
+        // History, markers and the host can reveal a range before the first layout of the new editor.
+        // Sticky scroll keeps the height of the last layout until the widget is drawn.
+        self.refresh_surrounding_lines();
         for closed in std::mem::take(&mut self.editors.closed) {
             self.remember_closed_editor(closed);
         }
