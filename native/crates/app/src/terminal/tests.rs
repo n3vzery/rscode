@@ -539,6 +539,13 @@ fn ctrl_l_keeps_the_commands_that_reach_scrollback_at_a_prompt() {
         assert_eq!(instance.row_text(line), "$ run");
         assert_eq!(instance.row_text(line + 1), "out");
         assert_eq!(instance.decorated_commands().first(), Some(&(Some(0), line, Some(0))));
+        assert_eq!(instance.current.command_line, None);
+        assert_eq!(instance.prompt_input.state(), prompt_input::PromptInputState::InputWithoutMarker);
+        instance.process(b"\x1b[H\x1b]133;A\x07$ \x1b]133;B\x07", &colors);
+        assert_eq!(instance.prompt_input.value(), "");
+        assert!(!instance.prompt_input.has_pending_input());
+        instance.process(b"new", &colors);
+        assert_eq!(instance.prompt_input.value(), "new");
         instance.process(b"\x1b[3J", &colors);
         assert_eq!(instance.command_start_row(&instance.commands[0]), None);
     }
@@ -770,6 +777,43 @@ const SMALL_OUTPUT_LIMIT: usize = 10 * 20 * OUTPUT_BYTES_PER_CELL;
 const COMMAND_START: &[u8] = b"\x1b]633;A\x07$ \x1b]633;B\x07run\r\n\x1b]633;C\x07";
 const COMMAND_END: &[u8] = b"\x1b]633;D;0\x07";
 
+#[test]
+fn restoring_hidden_scrollback_moves_live_markers_without_reviving_a_disposed_prompt() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(b"0\r\n1\r\n", &colors);
+    instance.process(COMMAND_START, &colors);
+    instance.process(b"3\r\n", &colors);
+    instance.process(COMMAND_END, &colors);
+    instance.process(b"4\r\n5\r\n6\r\n7\r\n8\r\n\x1b]633;A\x07$ \x1b]633;B\x07run", &colors);
+    assert_eq!(instance.command_start_row(&instance.commands[0]), Some(2));
+    assert_eq!(instance.command_row(instance.commands[0].end_line), Some(4));
+    assert_eq!(instance.command_row(instance.current.command_line), Some(9));
+    instance.current_mark = marks::CurrentMark::Line(9);
+    instance.navigation_highlight = Some(marks::NavigationHighlight { rows: 8..=9, outline_until: Instant::now() });
+
+    // Ghostty retains all six history rows on a page. Shrinking to three disposes
+    // the first command's A and B. A later, smaller cut cannot undo that disposal.
+    for scrolling_history in [3, 3, 6, 5, 6] {
+        instance.configure(Config { scrolling_history, ..Config::default() });
+        assert_eq!(instance.term.history_size(), scrolling_history);
+        let row = instance.command_row(instance.current.command_line).expect("live input");
+        assert_eq!(row, scrolling_history as i64 + 3);
+        assert_eq!(instance.row_text(row), "$ run");
+        assert_eq!(instance.current_mark, marks::CurrentMark::Line(row));
+        assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(row - 1..=row));
+        assert_eq!(instance.command_start_row(&instance.commands[0]), None);
+        assert_eq!(instance.command_row(instance.commands[0].end_line), Some(scrolling_history as i64 - 2));
+        assert_eq!(instance.decorated_commands(), [(None, row, None)]);
+        assert_eq!(instance.erase_visits, 0, "the D marker survives every change");
+    }
+    instance.process(b" now", &colors);
+    assert_eq!(instance.prompt_input.value(), "run now");
+    instance.clear();
+    assert_eq!(instance.command_row(instance.current.command_line), Some(0));
+    assert_eq!(instance.row_text(0), "$ run now");
+}
+
 /// At the cap, the history length stays at six while A moves from row nine to row five.
 /// The prompt and C end up on opposite sides of the erase boundary.
 #[test]
@@ -838,6 +882,8 @@ fn active_input_and_navigation_follow_eviction_before_an_erase() {
     assert_eq!(instance.current_mark, marks::CurrentMark::Line(5));
     assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(4..=5));
     assert_eq!(instance.command_row(instance.current.command_line), Some(5));
+    assert_eq!(instance.prompt_input.state(), prompt_input::PromptInputState::Input);
+    assert_eq!(instance.prompt_input.value(), "run");
     let processed = instance.process(b"\x1b]633;C\x07", &colors);
     let Some(ShellEvent::CommandExecuted(command)) = processed.shell_events.last() else { panic!("missing execution") };
     assert_eq!(command.command_line, "run");

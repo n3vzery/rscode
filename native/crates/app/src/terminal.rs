@@ -138,6 +138,9 @@ pub struct TerminalInstance {
     marked_commands: BTreeSet<(i64, usize)>,
     /// The logical row at the top of the buffer. Moving it shifts all markers at once.
     command_origin: i64,
+    /// Oldest logical row that can still own a marker. Growing scrollback can expose
+    /// older rows that Ghostty kept on a page, but cannot restore their markers.
+    command_floor: i64,
     #[cfg(test)]
     erase_visits: usize,
     /// The bytes of output that `commands` keep, and how many of the oldest keep none: a trim starts past them.
@@ -341,6 +344,7 @@ impl TerminalInstance {
             commands: Vec::new(),
             marked_commands: BTreeSet::new(),
             command_origin: 0,
+            command_floor: 0,
             #[cfg(test)]
             erase_visits: 0,
             finished_output: 0,
@@ -689,12 +693,19 @@ impl TerminalInstance {
         }
         match erase {
             Erase::Display => {
+                let old_display = self.command_origin + history as i64;
                 // At most one screen can enter history. Track eviction only if that can
                 // exceed the limit, then cut at the first row still on the display.
                 if history + self.term.screen_lines() > self.term.max_history_size() {
                     self.advance_output(bytes);
                 } else {
                     self.term.advance(bytes);
+                }
+                // Ctrl+L can save the displayed prompt along with the completed commands.
+                // Its old B must yield to the redraw. A B already in history still anchors
+                // wrapped input, even when the history limit moved the origin during J.
+                if self.prompt_input.state() == prompt_input::PromptInputState::Input {
+                    self.current.erase_lines(erase, old_display);
                 }
                 self.erase_commands(erase, self.term.history_size() as i64);
             }
@@ -726,7 +737,7 @@ impl TerminalInstance {
 
     /// xterm.js markers follow the buffer and are disposed when their row falls off its top.
     pub(crate) fn command_row(&self, marker: Option<i64>) -> Option<i64> {
-        marker.filter(|&row| row >= self.command_origin).map(|row| row - self.command_origin)
+        marker.filter(|&row| row >= self.command_floor).map(|row| row - self.command_origin)
     }
 
     pub(crate) fn command_start_row(&self, command: &FinishedCommand) -> Option<i64> {
@@ -749,7 +760,7 @@ impl TerminalInstance {
             }
             let command = &mut self.commands[index];
             command.erase_lines(erase, boundary);
-            if let Some(last) = command.last_line().filter(|&row| row >= self.command_origin) {
+            if let Some(last) = command.last_line().filter(|&row| row >= self.command_floor) {
                 self.marked_commands.insert((last, index));
             }
         }
@@ -761,6 +772,7 @@ impl TerminalInstance {
         let boundary = self.command_origin + history;
         if erase == Erase::Scrollback {
             self.command_origin = boundary;
+            self.command_floor = self.command_floor.max(boundary);
         }
         self.erase_finished_commands(erase, boundary);
         self.current.erase_lines(erase, boundary);
@@ -1051,6 +1063,7 @@ impl TerminalInstance {
             self.current_mark = marks::CurrentMark::Bottom;
             self.navigation_highlight = None;
             let kept = self.command_origin + self.term.history_size() as i64 + cursor.line.0 as i64;
+            self.command_origin = self.command_floor;
             for line in self.current.lines_mut() {
                 *line = (*line == Some(kept)).then_some(self.command_origin);
             }
@@ -1066,11 +1079,26 @@ impl TerminalInstance {
 
     /// The settings xterm.js reads live (`scrollback`, `wordSeparators`, `cursorStyle`, `vtExtensions`) changed.
     pub fn configure(&mut self, config: Config) {
-        let history = self.term.history_size();
+        let history = (config.scrolling_history != self.term.max_history_size()).then(|| self.term.history_size() as i64);
         self.term.set_options(config);
-        let evicted = history.saturating_sub(self.term.history_size());
-        if evicted > 0 && !self.term.mode().contains(TermMode::ALT_SCREEN) {
-            self.erase_commands(Erase::Scrollback, evicted as i64);
+        let Some(history) = history else { return };
+        let added = self.term.history_size() as i64 - history;
+        if added == 0 || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        if added < 0 {
+            self.erase_commands(Erase::Scrollback, -added);
+            return;
+        }
+        // The extra rows precede the old buffer. Keep the disposal floor fixed, even
+        // for an older prompt whose command's D marker survived the previous cut.
+        self.command_origin -= added;
+        self.prompt_input.move_command_start(self.command_row(self.current.command_line));
+        if let marks::CurrentMark::Line(line) = &mut self.current_mark {
+            *line += added;
+        }
+        if let Some(highlight) = &mut self.navigation_highlight {
+            highlight.rows = *highlight.rows.start() + added..=*highlight.rows.end() + added;
         }
     }
 
