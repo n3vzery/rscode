@@ -78,7 +78,7 @@ impl CommandLines {
     /// Limit physical rows as well as cells. Even a single wrapped line can
     /// span the entire buffer, with only its prefix included in the result.
     pub(crate) fn read_batch(&mut self, instance: &TerminalInstance) -> Option<LineBatch> {
-        if self.resize_generation != instance.term.resize_generation() || instance.term.mode().contains(TermMode::ALT_SCREEN) {
+        if self.resize_generation != instance.term.resize_generation() {
             return None;
         }
         instance.quick_fix_row(Some(self.end))?;
@@ -270,6 +270,10 @@ impl TerminalInstance {
     /// A height change can leave a marker beyond the buffer even when its
     /// logical row is still above the disposal floor.
     fn quick_fix_row(&self, marker: Option<i64>) -> Option<i64> {
+        // Normal-buffer markers cannot identify a row of a full-screen application.
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
         let row = self.command_row(marker)?;
         let count = self.term.history_size() + self.term.screen_lines();
         (0..count as i64).contains(&row).then_some(row)
@@ -282,7 +286,7 @@ impl TerminalInstance {
     /// quickFixAddon.ts registers the decoration at the cursor when fixes resolve.
     /// D still determines whether the command may receive or run those fixes.
     pub(crate) fn register_quick_fix_marker(&mut self, index: usize) -> bool {
-        if !self.quick_fix_command_is_live(index) || self.term.mode().contains(TermMode::ALT_SCREEN) {
+        if !self.quick_fix_command_is_live(index) {
             return false;
         }
         self.quick_fix_marker = Some(self.command_origin + self.buffer_cursor().line);

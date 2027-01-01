@@ -417,6 +417,12 @@ mod tests {
             assert_eq!(workbench.live_terminal_quick_fixes(id).unwrap().1, line, "moving the cursor leaves the registered marker in place");
             workbench.terminal_data(id, b"\x1b[3J", window, cx);
             assert_eq!(workbench.live_terminal_quick_fixes(id).unwrap().1, line - history);
+            workbench.terminal_data(id, b"\x1b[?1049h", window, cx);
+            assert!(workbench.live_terminal_quick_fixes(id).is_none());
+            assert!(workbench.terminal_quick_fix_menu_actions(id, 0).is_empty());
+            workbench.execute_command("_terminal.runQuickFix.0", vec![json!(id), json!(0)], window, cx);
+            workbench.terminal_data(id, b"\x1b[?1049l", window, cx);
+            assert_eq!(workbench.live_terminal_quick_fixes(id).unwrap().1, line - history);
             assert_eq!(workbench.terminal_quick_fix_menu_actions(id, 0).len(), 2);
             workbench.show_terminal_quick_fixes(None, cx);
             assert!(workbench.action_widget_visible());
@@ -563,6 +569,19 @@ mod tests {
             workbench.terminal_data(id, data.as_bytes(), window, cx);
             workbench.terminal_data(id, b"\x1b]633;A\x07$ \x1b]633;B\x07other\r\n\x1b]633;E;other\x07\x1b]633;C\x07\x1b]633;D;0\x07", window, cx);
             assert!(!workbench.terminal_view.quick_fixes.pending.contains_key(&id));
+            workbench.terminal_data(id, data.as_bytes(), window, cx);
+            assert_eq!(workbench.terminal_view.quick_fixes.pending.len(), 1);
+
+            let instance = workbench.terminal_view.instance(id).unwrap();
+            let previous = instance.last_nonempty_command.unwrap();
+            let count = instance.commands.len();
+            let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+            workbench.reuse_terminal(id, launch, "", window, cx);
+            assert!(workbench.terminal_view.quick_fixes.pending.is_empty());
+            let instance = workbench.terminal_view.instance_mut(id).unwrap();
+            assert_eq!(instance.commands.len(), count);
+            assert!(!instance.register_quick_fix_marker(previous));
+
             workbench.terminal_data(id, data.as_bytes(), window, cx);
             assert_eq!(workbench.terminal_view.quick_fixes.pending.len(), 1);
             workbench.dispose_terminal(id, 1, window, cx);

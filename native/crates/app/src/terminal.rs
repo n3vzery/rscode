@@ -479,6 +479,9 @@ impl TerminalInstance {
         self.term.release_render_hold();
         self.process(b"\n\x1b[G", colors);
         self.process(initial_text.as_bytes(), colors);
+        // Keep the command history, but a delayed fix belongs to the previous process.
+        self.last_nonempty_command = None;
+        self.quick_fix_marker = None;
         self.reset_input();
         self.osc99_sequences.clear();
         self.osc99 = Default::default();
