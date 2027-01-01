@@ -178,6 +178,26 @@ fn eviction_counts_keep_the_pre_resize_rows_when_the_limit_changes_in_the_altern
 }
 
 #[test]
+fn eviction_counts_restore_only_the_pages_retained_by_the_inactive_normal_screen() {
+    let mut term = Term::new(80, 6, Config::default());
+    term.advance(&b"\r\n".repeat(10_005));
+    term.advance(b"\x1b[Hprompt\r\n");
+    assert_eq!(term.history_size(), 10_000);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049"), 0);
+    assert_eq!(term.advance_with_eviction(b"h"), 0);
+    term.resize(80, 3);
+    let shrink = term.set_options(Config { scrolling_history: 1, ..Config::default() });
+    assert_eq!((shrink.evicted, shrink.restored), (9_999, 0));
+    let grow = term.set_options(Config::default());
+    assert_eq!(grow.evicted, 0);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l"), 0);
+    assert!(term.history_size() < 10_000, "the smaller limit reclaimed whole historical pages");
+    assert_eq!(grow.restored + 1, term.history_size());
+    assert_eq!(term.cursor().point, Point::new(Line(1), Column(0)));
+    assert_eq!([0, 1, 2].map(|row| viewport_text(&term, row)), ["prompt", "", ""]);
+}
+
+#[test]
 fn eviction_counts_exclude_reported_losses_and_include_restored_rows() {
     let mut term = Term::new(12, 6, Config { scrolling_history: 2, ..Config::default() });
     term.advance(b"\r\n\r\nA\r\nB\r\nC\r\nD\r\nE\r\nF");

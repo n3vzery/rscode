@@ -990,6 +990,26 @@ fn raising_scrollback_in_vim_rebases_normal_commands_and_navigation_once() {
 }
 
 #[test]
+fn growing_scrollback_after_page_pruning_in_vim_keeps_the_prompt_on_its_text() {
+    let colors = dark_colors();
+    let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+    let mut instance = TerminalInstance::new(1, launch, 80, 6, Config::default()).0;
+    instance.process(&b"\r\n".repeat(10_005), &colors);
+    instance.process(COMMAND_START, &colors);
+    instance.process(COMMAND_END, &colors);
+    assert_eq!(instance.term.history_size(), 10_000);
+    instance.process(b"\x1b[?1049h", &colors);
+    instance.configure(Config { scrolling_history: 1, ..Config::default() });
+    instance.configure(Config::default());
+    instance.process(b"\x1b[?1049l", &colors);
+    let history = instance.term.history_size() as i64;
+    assert!(history < 10_000);
+    assert_eq!(instance.decorated_commands(), [(Some(0), history + 4, Some(0))]);
+    assert_eq!(instance.row_text(history + 4), "$ run");
+    assert_eq!(instance.command_row(instance.commands[0].end_line), Some(history + 5));
+}
+
+#[test]
 fn raising_scrollback_in_vim_cannot_revive_a_prompt_evicted_on_entry() {
     let colors = dark_colors();
     let mut instance = small_scrollback_terminal();

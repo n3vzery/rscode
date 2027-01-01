@@ -23,11 +23,48 @@ pub(crate) enum ExtensionLines {
 /// A zero-length top matcher keeps every logical line. Keep the range in the
 /// command's coordinates so scrollback changes between reads move it with D.
 pub(crate) struct CommandLines {
-    next: i64,
+    cursor: LineCursor,
     end: i64,
     resize_generation: u64,
+    display: Option<DisplayRead>,
+}
+
+#[derive(Clone)]
+struct LineCursor {
+    next: i64,
     line_start: i64,
     line: String,
+    emitted: usize,
+}
+
+struct DisplayRead {
+    generation: u64,
+    /// Start of the mutable rows, including any wrapped prefix from history.
+    retry: Option<LineCursor>,
+}
+
+pub(crate) struct LineBatch {
+    start: usize,
+    lines: Vec<String>,
+    last: bool,
+}
+
+impl LineBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// A replay can overlap batches already received. Reject changed or missing
+    /// lines before the matcher can see a mixture of two versions.
+    pub(crate) fn append_to(self, output: &mut Vec<String>) -> Option<()> {
+        let prior = output.get(self.start..)?;
+        let overlap = prior.len().min(self.lines.len());
+        if (self.last && prior.len() > overlap) || prior[..overlap] != self.lines[..overlap] {
+            return None;
+        }
+        output.extend(self.lines.into_iter().skip(overlap));
+        Some(())
+    }
 }
 
 const WRAPPED_LINE_CELLS: usize = 4096;
@@ -35,31 +72,50 @@ const MAX_ROWS_PER_READ: usize = 40;
 
 impl CommandLines {
     pub(crate) fn done(&self) -> bool {
-        self.next >= self.end
+        self.cursor.next >= self.end
     }
 
     /// Limit physical rows as well as cells. Even a single wrapped line can
     /// span the entire buffer, with only its prefix included in the result.
-    pub(crate) fn read_batch(&mut self, instance: &TerminalInstance) -> Option<Vec<String>> {
+    pub(crate) fn read_batch(&mut self, instance: &TerminalInstance) -> Option<LineBatch> {
         if self.resize_generation != instance.term.resize_generation() || instance.term.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
-        instance.quick_fix_end_row(Some(self.end))?;
+        instance.quick_fix_row(Some(self.end))?;
+        let generation = instance.term.write_generation();
+        if let Some(display) = &mut self.display && display.generation != generation {
+            // A write might just append a prompt. Recheck the live prefix once,
+            // leaving all the immutable scrollback already sent to the matcher.
+            self.cursor = display.retry.take()?;
+            display.generation = generation;
+        }
         let prefix = WRAPPED_LINE_CELLS / instance.term.columns().max(1);
-        let stop = self.end.min(self.next.saturating_add(prefix.clamp(1, MAX_ROWS_PER_READ) as i64));
-        let mut lines = Vec::new();
-        while self.next < stop {
-            let row = instance.command_row(Some(self.next))?;
-            if self.next - self.line_start <= prefix as i64 {
-                self.line.push_str(&instance.row_text(row));
-            }
-            self.next += 1;
-            if self.done() || !instance.row_is_continuation(row + 1) {
-                lines.push(std::mem::take(&mut self.line));
-                self.line_start = self.next;
+        let cursor = &mut self.cursor;
+        let mut stop = self.end.min(cursor.next.saturating_add(prefix.clamp(1, MAX_ROWS_PER_READ) as i64));
+        if stop < self.end && self.display.is_none() {
+            let first_active = instance.command_origin + instance.term.history_size() as i64;
+            if cursor.next < first_active {
+                // Read the whole mutable suffix in one turn whenever it fits.
+                stop = stop.min(first_active);
+            } else {
+                self.display = Some(DisplayRead { generation, retry: Some(cursor.clone()) });
             }
         }
-        Some(lines)
+        let mut lines = Vec::new();
+        while cursor.next < stop {
+            let row = instance.command_row(Some(cursor.next))?;
+            if cursor.next - cursor.line_start <= prefix as i64 {
+                cursor.line.push_str(&instance.row_text(row));
+            }
+            cursor.next += 1;
+            if cursor.next >= self.end || !instance.row_is_continuation(row + 1) {
+                lines.push(std::mem::take(&mut cursor.line));
+                cursor.line_start = cursor.next;
+            }
+        }
+        let start = cursor.emitted;
+        cursor.emitted += lines.len();
+        Some(LineBatch { start, lines, last: self.done() })
     }
 }
 
@@ -211,12 +267,30 @@ fn git_create_pr(_: &str, output: &OutputMatch) -> Vec<Fix> {
 }
 
 impl TerminalInstance {
-    /// A height change can leave D beyond the last retained row even though its
-    /// logical marker is still above the disposal floor.
-    pub(crate) fn quick_fix_end_row(&self, marker: Option<i64>) -> Option<i64> {
+    /// A height change can leave a marker beyond the buffer even when its
+    /// logical row is still above the disposal floor.
+    fn quick_fix_row(&self, marker: Option<i64>) -> Option<i64> {
         let row = self.command_row(marker)?;
         let count = self.term.history_size() + self.term.screen_lines();
         (0..count as i64).contains(&row).then_some(row)
+    }
+
+    pub(crate) fn quick_fix_command_is_live(&self, index: usize) -> bool {
+        self.last_nonempty_command == Some(index) && self.commands.get(index).and_then(|command| self.quick_fix_row(command.end_line)).is_some()
+    }
+
+    /// quickFixAddon.ts registers the decoration at the cursor when fixes resolve.
+    /// D still determines whether the command may receive or run those fixes.
+    pub(crate) fn register_quick_fix_marker(&mut self, index: usize) -> bool {
+        if !self.quick_fix_command_is_live(index) || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        self.quick_fix_marker = Some(self.command_origin + self.buffer_cursor().line);
+        true
+    }
+
+    pub(crate) fn quick_fix_marker_row(&self) -> Option<i64> {
+        self.quick_fix_row(self.quick_fix_marker)
     }
 
     /// The builtin fixes for a finished command, in registration order.
@@ -257,8 +331,9 @@ impl TerminalInstance {
             (false, 0) => {
                 let next = command.executed_line?.max(self.command_floor).saturating_add(matcher.offset.max(0));
                 let end = command.end_line?;
-                self.quick_fix_end_row(Some(end))?;
-                return Some(ExtensionLines::All(CommandLines { next, end, resize_generation: self.term.resize_generation(), line_start: next, line: String::new() }));
+                self.quick_fix_row(Some(end))?;
+                let cursor = LineCursor { next, line_start: next, line: String::new(), emitted: 0 };
+                return Some(ExtensionLines::All(CommandLines { cursor, end, resize_generation: self.term.resize_generation(), display: None }));
             }
             (false, length) => length - 1,
         };
@@ -272,7 +347,7 @@ impl TerminalInstance {
             ExtensionLines::All(mut reader) => {
                 let mut lines = Vec::new();
                 while !reader.done() {
-                    lines.extend(reader.read_batch(self)?);
+                    reader.read_batch(self)?.append_to(&mut lines)?;
                 }
                 Some(lines)
             }
@@ -283,7 +358,7 @@ impl TerminalInstance {
     /// first retained row, excluding rows later exposed by a larger history limit.
     fn output_lines(&self, command: &FinishedCommand, matcher: &OutputMatcher, from_bottom: bool, limit: usize) -> Option<Vec<String>> {
         let mut first = command.executed_line?.max(self.command_floor) - self.command_origin;
-        let mut last = self.quick_fix_end_row(command.end_line)?;
+        let mut last = self.quick_fix_row(command.end_line)?;
         if matcher.anchor_bottom {
             last = last.saturating_sub(matcher.offset.max(0));
             if first <= last && first > self.command_floor - self.command_origin && self.row_is_continuation(first) {
@@ -400,6 +475,18 @@ mod tests {
     const PORT_ERROR: &str = "Error: listen EADDRINUSE: address already in use :::3000";
 
     #[test]
+    fn erasing_the_cursor_marker_hides_the_bulb_even_when_the_finish_survives() {
+        let (mut instance, colors) = terminal();
+        instance.process(format!("{NODE_START}\x1b]633;C\x07{PORT_ERROR}\r\n\x1b]633;D;1\x07").as_bytes(), &colors);
+        instance.process(&b"\r\n".repeat(10), &colors);
+        assert!(instance.register_quick_fix_marker(0));
+        assert_eq!(instance.quick_fix_marker_row(), Some(12));
+        instance.process(b"\x1b[2J", &colors);
+        assert!(instance.quick_fix_command_is_live(0));
+        assert_eq!(instance.quick_fix_marker_row(), None);
+    }
+
+    #[test]
     fn quick_fixes_use_the_retained_output_tail_after_c_scrolled_out_before_d() {
         let (mut instance, colors) = terminal();
         instance.process(format!("{NODE_START}\x1b]633;C\x07").as_bytes(), &colors);
@@ -468,11 +555,11 @@ mod tests {
         let instance = run(&format!("skip\n{}\nafter\n", "w".repeat(80 * 60)), 1, "npm run x");
         let matcher = OutputMatcher { line_matcher: Regex::new("after").unwrap(), anchor_bottom: false, offset: 1, length: 0 };
         let Some(ExtensionLines::All(mut reader)) = instance.begin_lines_for_command(&instance.commands[0], &matcher) else { panic!("expected incremental output") };
-        let start = reader.next;
+        let start = reader.cursor.next;
         assert!(reader.read_batch(&instance).unwrap().is_empty());
-        assert_eq!(reader.next - start, 40);
+        assert_eq!(reader.cursor.next - start, 40);
         assert!(!reader.done());
-        assert_eq!(reader.read_batch(&instance).unwrap(), ["w".repeat(80 * (1 + 4096 / 80)), "after".to_owned()]);
+        assert_eq!(reader.read_batch(&instance).unwrap().lines, ["w".repeat(80 * (1 + 4096 / 80)), "after".to_owned()]);
         assert!(reader.done());
     }
 
@@ -482,11 +569,73 @@ mod tests {
         let mut instance = run(&output, 1, "npm run x");
         let matcher = OutputMatcher { line_matcher: Regex::new("x").unwrap(), anchor_bottom: false, offset: 0, length: 0 };
         let Some(ExtensionLines::All(mut reader)) = instance.begin_lines_for_command(&instance.commands[0], &matcher) else { panic!("expected incremental output") };
-        assert_eq!(reader.read_batch(&instance).unwrap(), (0..40).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert_eq!(reader.read_batch(&instance).unwrap().lines, (0..40).map(|i| i.to_string()).collect::<Vec<_>>());
         instance.configure(Config { scrolling_history: 80, ..Config::default() });
-        assert_eq!(reader.read_batch(&instance).unwrap(), (40..80).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert_eq!(reader.read_batch(&instance).unwrap().lines, (40..80).map(|i| i.to_string()).collect::<Vec<_>>());
         instance.configure(Config { scrolling_history: 0, ..Config::default() });
         assert!(reader.read_batch(&instance).is_none());
+    }
+
+    fn read_on_a_tall_screen() -> (TerminalInstance, colors::TerminalColors, CommandLines, Vec<String>) {
+        let (mut instance, colors) = terminal();
+        assert!(instance.resize(80, 100));
+        let output = (0..92).map(|i| format!("{i}\r\n")).collect::<String>();
+        instance.process(format!("{NODE_START}\x1b]633;C\x07{output}\x1b]633;D;1\x07").as_bytes(), &colors);
+        let matcher = OutputMatcher { line_matcher: Regex::new(r"\d+").unwrap(), anchor_bottom: false, offset: 0, length: 0 };
+        let Some(ExtensionLines::All(mut reader)) = instance.begin_lines_for_command(&instance.commands[0], &matcher) else { panic!("expected incremental output") };
+        let mut lines = Vec::new();
+        reader.read_batch(&instance).unwrap().append_to(&mut lines).unwrap();
+        assert_eq!(lines, (0..40).map(|i| i.to_string()).collect::<Vec<_>>());
+        (instance, colors, reader, lines)
+    }
+
+    #[test]
+    fn zero_length_reads_reject_mixed_output_after_an_in_place_rewrite() {
+        let (mut instance, colors, mut reader, mut lines) = read_on_a_tall_screen();
+        // Change a delivered row and an unread one, then return to the same D.
+        instance.process(b"\x1b[2;1Hfirst\x1b[62;1Hlast\x1b[94;1H", &colors);
+        assert_eq!(instance.row_text(1), "first");
+        assert_eq!(instance.row_text(61), "last");
+        assert_eq!(instance.command_row(instance.commands[0].end_line), Some(93));
+        assert_eq!(instance.term.cursor().point.line, Line(93));
+        assert!(reader.read_batch(&instance).unwrap().append_to(&mut lines).is_none());
+    }
+
+    #[test]
+    fn zero_length_reads_recheck_a_live_prefix_once_after_an_unrelated_append() {
+        let (mut instance, colors, mut reader, mut lines) = read_on_a_tall_screen();
+        instance.process(b"$ prompt\r\n", &colors);
+        reader.read_batch(&instance).unwrap().append_to(&mut lines).unwrap();
+        assert_eq!(lines.len(), 40, "the recheck does not duplicate the prefix");
+        while !reader.done() {
+            reader.read_batch(&instance).unwrap().append_to(&mut lines).unwrap();
+        }
+        assert_eq!(lines, (0..92).map(|i| i.to_string()).collect::<Vec<_>>());
+
+        let (mut instance, colors, mut reader, mut lines) = read_on_a_tall_screen();
+        instance.process(b"$ ", &colors);
+        reader.read_batch(&instance).unwrap().append_to(&mut lines).unwrap();
+        instance.process(b"more", &colors);
+        assert!(reader.read_batch(&instance).is_none(), "continued writes cannot cause unbounded retries");
+    }
+
+    #[test]
+    fn zero_length_reads_keep_progress_through_history_while_the_prompt_appends() {
+        let (mut instance, colors) = terminal();
+        let output = (0..135).map(|i| format!("{i}\r\n")).collect::<String>();
+        instance.process(format!("{NODE_START}\x1b]633;C\x07{output}\x1b]633;D;1\x07").as_bytes(), &colors);
+        let matcher = OutputMatcher { line_matcher: Regex::new(r"\d+").unwrap(), anchor_bottom: false, offset: 1, length: 0 };
+        let Some(ExtensionLines::All(mut reader)) = instance.begin_lines_for_command(&instance.commands[0], &matcher) else { panic!("expected incremental output") };
+        let mut lines = Vec::new();
+        for expected in [40, 80, 108] {
+            reader.read_batch(&instance).unwrap().append_to(&mut lines).unwrap();
+            assert_eq!(lines.len(), expected);
+            if !reader.done() {
+                instance.process(b"more\r\n", &colors);
+            }
+        }
+        assert!(reader.done());
+        assert_eq!(lines, (27..135).map(|i| i.to_string()).collect::<Vec<_>>());
     }
 
     #[test]
@@ -495,7 +644,7 @@ mod tests {
         let mut instance = run(&output, 1, "npm run x");
         let matcher = OutputMatcher { line_matcher: Regex::new(r"\d+").unwrap(), anchor_bottom: false, offset: 1, length: 0 };
         let Some(ExtensionLines::All(mut reader)) = instance.begin_lines_for_command(&instance.commands[0], &matcher) else { panic!("expected incremental output") };
-        assert_eq!(reader.read_batch(&instance).unwrap().len(), 40);
+        assert_eq!(reader.read_batch(&instance).unwrap().lines.len(), 40);
         assert!(instance.resize(80, 5));
         let command = &instance.commands[0];
         assert_eq!(instance.command_row(command.end_line), Some(109));

@@ -15,7 +15,7 @@ use super::action_widget::Anchor;
 use super::terminal_view::grid;
 use crate::action_list::{Item, ItemKind};
 use crate::commands::Outcome;
-use crate::terminal::quick_fix::{CommandLines, ExtensionLines, Fix, OutputMatch, OutputMatcher, QuickFix, dedup, exit_result_matches};
+use crate::terminal::quick_fix::{CommandLines, ExtensionLines, Fix, LineBatch, OutputMatch, OutputMatcher, QuickFix, dedup, exit_result_matches};
 
 /// mainThreadTerminalService.ts `$registerQuickFixProvider` caps positive lengths at 40.
 const MAX_EXTENSION_LINES: usize = 40;
@@ -122,18 +122,18 @@ impl Selector {
         command: String,
         mut reader: CommandLines,
     ) -> Option<(Self, Value)> {
-        let (mut send, mut receive) = futures::channel::mpsc::channel::<Vec<String>>(1);
+        let (mut send, mut receive) = futures::channel::mpsc::channel::<LineBatch>(1);
         let matched = cx.background_executor().spawn(async move {
             let mut lines = Vec::new();
             while let Some(batch) = receive.next().await {
-                lines.extend(batch);
+                batch.append_to(&mut lines)?;
             }
             let result = self.match_result(&command, lines)?;
             Some((self, result))
         });
         while !reader.done() {
             let batch = workbench.read_with(cx, |workbench, _| {
-                let (instance, _) = workbench.terminal_quick_fix_target(id, index)?;
+                let instance = workbench.terminal_quick_fix_target(id, index)?;
                 reader.read_batch(instance)
             }).ok()??;
             if !batch.is_empty() {
@@ -227,7 +227,7 @@ impl Workbench {
                 return;
             }
             let _ = workbench.update(cx, |workbench, cx| {
-                if workbench.terminal_quick_fix_target(id, index).is_none() {
+                if !workbench.terminal_view.instance_mut(id).is_some_and(|instance| instance.register_quick_fix_marker(index)) {
                     return;
                 }
                 workbench.terminal_view.quick_fixes.shown.insert(id, Shown { command: index, fixes: Rc::new(fixes) });
@@ -239,21 +239,15 @@ impl Workbench {
 
     /// An empty prompt leaves a pending answer eligible. A newer nonempty command
     /// or the loss of the finish marker invalidates pending and published fixes alike.
-    fn terminal_quick_fix_target(&self, id: u32, index: usize) -> Option<(&crate::terminal::TerminalInstance, i64)> {
-        let instance = self.terminal_view.instance(id)?;
-        if instance.last_nonempty_command != Some(index) {
-            return None;
-        }
-        let line = instance.quick_fix_end_row(instance.commands.get(index)?.end_line)?;
-        Some((instance, line))
+    fn terminal_quick_fix_target(&self, id: u32, index: usize) -> Option<&crate::terminal::TerminalInstance> {
+        self.terminal_view.instance(id).filter(|instance| instance.quick_fix_command_is_live(index))
     }
 
-    /// quickFixAddon.ts `registerMarker()`: the bulb follows the line of D, including
-    /// scrollback cuts between finishing, rendering and accepting a fix.
+    /// Both the command's finish and the decoration's cursor marker must survive.
     pub(super) fn live_terminal_quick_fixes(&self, id: u32) -> Option<(&Shown, i64)> {
         let shown = self.terminal_view.quick_fixes.shown.get(&id)?;
-        let (_, line) = self.terminal_quick_fix_target(id, shown.command)?;
-        Some((shown, line))
+        let instance = self.terminal_quick_fix_target(id, shown.command)?;
+        Some((shown, instance.quick_fix_marker_row()?))
     }
 
     /// `showMenu`: the action widget with a Quick Fix header and each fix, at the light bulb or (from the keyboard)
@@ -321,7 +315,10 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             killed.await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
-                let Some((instance, _)) = workbench.terminal_quick_fix_target(id, command) else { return };
+                let Some(instance) = workbench.terminal_quick_fix_target(id, command) else { return };
+                if instance.quick_fix_marker_row().is_none() {
+                    return;
+                }
                 workbench.run_terminal_command(id, instance.commands[command].command.clone(), false, window, cx);
             });
         })
@@ -390,7 +387,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn git_similar_follows_the_finish_marker_and_cannot_run_after_clear(cx: &mut gpui::TestAppContext) {
+    fn git_similar_marks_the_new_prompt_at_resolution_and_cannot_run_after_clear(cx: &mut gpui::TestAppContext) {
         let (workbench, id, cx) = crate::workbench::terminal_view::tests::workbench_with_extension_terminal(cx);
         let written = Rc::new(std::cell::RefCell::new(String::new()));
         let sink = written.clone();
@@ -414,7 +411,10 @@ mod tests {
             let instance = workbench.terminal_view.instance(id).unwrap();
             let history = instance.term.history_size() as i64;
             assert!(history > 0);
-            assert_eq!(line, history + i64::from(instance.term.cursor().point.line.0) - 1);
+            assert_eq!(line, history + i64::from(instance.term.cursor().point.line.0));
+            assert_eq!(instance.command_row(instance.commands[shown.command].end_line), Some(line - 1));
+            workbench.terminal_data(id, b"\x1b[A", window, cx);
+            assert_eq!(workbench.live_terminal_quick_fixes(id).unwrap().1, line, "moving the cursor leaves the registered marker in place");
             workbench.terminal_data(id, b"\x1b[3J", window, cx);
             assert_eq!(workbench.live_terminal_quick_fixes(id).unwrap().1, line - history);
             assert_eq!(workbench.terminal_quick_fix_menu_actions(id, 0).len(), 2);
@@ -550,10 +550,16 @@ mod tests {
         let provide = messages.try_iter().find(|message| message.method == "$provideTerminalQuickFixes").expect("provider request");
         assert_eq!(provide.args[1]["outputMatch"]["outputLines"], json!(lines));
         assert_eq!(provide.args[1]["outputMatch"]["regexMatch"][1], "92");
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.terminal_data(id, b"\r\n$ ", window, cx);
+        });
         provide.reply.unwrap().send(Ok(json!([{ "terminalCommand": "repair" }]))).unwrap();
         cx.run_until_parked();
         workbench.update_in(cx, |workbench, window, cx| {
-            assert_eq!(workbench.live_terminal_quick_fixes(id).unwrap().0.fixes[0].label(), "Run: repair");
+            let (shown, line) = workbench.live_terminal_quick_fixes(id).unwrap();
+            assert_eq!(shown.fixes[0].label(), "Run: repair");
+            let instance = workbench.terminal_view.instance(id).unwrap();
+            assert_eq!(instance.command_row(instance.commands[shown.command].end_line), Some(line - 1), "the prompt arrived while the provider was pending");
             workbench.terminal_data(id, data.as_bytes(), window, cx);
             workbench.terminal_data(id, b"\x1b]633;A\x07$ \x1b]633;B\x07other\r\n\x1b]633;E;other\x07\x1b]633;C\x07\x1b]633;D;0\x07", window, cx);
             assert!(!workbench.terminal_view.quick_fixes.pending.contains_key(&id));

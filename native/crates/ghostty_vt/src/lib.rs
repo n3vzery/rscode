@@ -496,6 +496,7 @@ pub struct Term {
     normal_before_alt: Option<NormalRows>,
     screen_scan: ScreenScan,
     resize_generation: u64,
+    write_generation: u64,
     raw: Terminal<'static>,
     config: Config,
     default_colors: Option<DefaultColors>,
@@ -504,8 +505,19 @@ pub struct Term {
 struct NormalRows {
     original: usize,
     evicted: usize,
-    /// Physical history at the switch, including the rows above the configured limit.
-    history: usize,
+    /// Boundary between history at the switch and rows a later resize may displace.
+    first_active: Option<TrackedPoint>,
+}
+
+impl NormalRows {
+    /// PageList.zig setMaxLines can free whole pages while the normal screen is
+    /// inactive. TrackedGridRef::point resolves on the screen that owns the pin.
+    fn retained_history(&self) -> usize {
+        self.first_active.as_ref()
+            .filter(|pin| pin.has_value())
+            .and_then(|pin| pin.point(Space::Screen).unwrap())
+            .map_or(0, |point| point.y as usize)
+    }
 }
 
 /// Changes to the normal buffer's origin, in order. A restored row may already
@@ -592,7 +604,16 @@ impl Term {
             .and_then(|effects| effects.with_on_render_hold())
             .unwrap();
         raw.set_scrollback_max_bytes(Some(usize::MAX)).unwrap();
-        let mut term = Term { selection: None, normal_before_alt: None, screen_scan: ScreenScan::default(), resize_generation: 0, raw, config: Config::default(), default_colors: None };
+        let mut term = Term {
+            selection: None,
+            normal_before_alt: None,
+            screen_scan: ScreenScan::default(),
+            resize_generation: 0,
+            write_generation: 0,
+            raw,
+            config: Config::default(),
+            default_colors: None,
+        };
         term.apply_config(&config);
         term.config = config;
         term
@@ -662,7 +683,7 @@ impl Term {
     }
 
     fn normal_history_size(&self) -> usize {
-        self.normal_before_alt.as_ref().map_or_else(|| self.history_size(), |rows| rows.history.min(self.config.scrolling_history))
+        self.normal_before_alt.as_ref().map_or_else(|| self.history_size(), |rows| rows.retained_history().min(self.config.scrolling_history))
     }
 
     fn apply_config(&mut self, config: &Config) {
@@ -717,6 +738,7 @@ impl Term {
     }
 
     fn write_to_screen(&mut self, bytes: &[u8], screen: Screen) -> Screen {
+        self.write_generation = self.write_generation.wrapping_add(1);
         self.raw.vt_write(bytes);
         let next = self.active_screen();
         // xterm.js clears the selection when the other buffer activates.
@@ -733,8 +755,11 @@ impl Term {
         let mut normal = self.normal_before_alt.take();
         let mut screen = self.active_screen();
         let mut start = 0;
+        let mut next_enters = false;
         let mut scan = self.screen_scan;
         for end in scan.boundaries(bytes).chain(std::iter::once(bytes.len())) {
+            let entering = next_enters;
+            next_enters = bytes.get(end) == Some(&b'h');
             if start == end {
                 continue;
             }
@@ -745,7 +770,8 @@ impl Term {
                 if screen != Screen::Alternate && let Some(rows) = &mut normal {
                     // PageList.zig trimTrailingBlankRows would stop at a retained bottom
                     // pin. Count only the extra rows hidden by resizing the inactive screen.
-                    let hidden = rows.history.saturating_sub(self.config.scrolling_history);
+                    let hidden = rows.retained_history().saturating_sub(self.config.scrolling_history);
+                    rows.first_active = None;
                     rows.evicted += self.hidden_rows().saturating_sub(hidden);
                 }
                 continue;
@@ -754,11 +780,14 @@ impl Term {
             let history = self.scrollback_rows();
             let bottom = self.bottommost_line();
             let old_row = history.min(self.config.scrolling_history) + bottom.0 as usize;
-            let rows = normal.get_or_insert(NormalRows { original: old_row + 1, evicted: 0, history: 0 });
+            let rows = normal.get_or_insert(NormalRows { original: old_row + 1, evicted: 0, first_active: None });
+            // Only a possible DECSET needs a persistent pin. Row zero lies above
+            // every trailing blank row a height shrink can trim.
+            let first_active = (entering && history != 0).then(|| self.track(Point::new(Line(0), Column(0))));
             let anchor = self.track(Point::new(bottom, Column(0)));
             screen = self.write_to_screen(part, screen);
             if screen == Screen::Alternate {
-                rows.history = history;
+                rows.first_active = first_active;
             } else if let Some(point) = self.tracked_point(&anchor) {
                 let new_row = self.history_size() as i64 + i64::from(point.line.0);
                 rows.evicted += old_row.saturating_sub(new_row as usize);
@@ -786,6 +815,7 @@ impl Term {
     pub fn reset(&mut self) {
         self.normal_before_alt = None;
         self.screen_scan = ScreenScan::default();
+        self.write_generation = self.write_generation.wrapping_add(1);
         self.raw.reset();
     }
 
@@ -804,6 +834,11 @@ impl Term {
     /// Two reads at the same dimensions may span a resize that moved buffer rows.
     pub fn resize_generation(&self) -> u64 {
         self.resize_generation
+    }
+
+    /// Writes can replace cells without moving either the cursor or the buffer origin.
+    pub fn write_generation(&self) -> u64 {
+        self.write_generation
     }
 
     /// The cell size in pixels, for `CSI 14 t` and `CSI 16 t`.

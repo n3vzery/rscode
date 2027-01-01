@@ -359,7 +359,7 @@ impl Workbench {
     }
 
     /// quickFixAddon.ts `_registerQuickFixDecoration`: a light bulb (a sparkle when every fix explains) over the gutter
-    /// of the line the cursor was on when the command finished, opening the fixes on a click.
+    /// of the line the cursor was on when the fixes resolved, opening the fixes on a click.
     fn terminal_light_bulb(&self, id: u32, origin: gpui::Point<gpui::Pixels>, viewport_y: i64, rows: i64, scalar: f32, cell_height: f32, cx: &mut gpui::Context<Self>) -> Option<AnyElement> {
         if self.setting("terminal.integrated.shellIntegration.quickFixEnabled") == json!(false) {
             return None;
