@@ -124,6 +124,7 @@ pub enum InstallError {
     Platform(String, &'static str),
     NoRelease(String),
     Incompatible(String, String),
+    MissingGalleryKey,
     Signature(&'static str),
     /// An extension and the name of its disabled store.
     StoreDisabled(String, String),
@@ -146,6 +147,7 @@ impl std::fmt::Display for InstallError {
             Self::Platform(id, platform) => write!(f, "The '{id}' extension is not available in {} for the {platform} platform.", crate::product_name()),
             Self::NoRelease(name) => write!(f, "Can't install release version of '{name}' extension because it has no release version."),
             Self::Incompatible(id, version) => write!(f, "Can't install '{id}' extension because it is not compatible with the current version of {} (version {version}).", crate::product_name()),
+            Self::MissingGalleryKey => f.write_str("RSCode cannot verify this extension. The store provided a signature without the public key required for Open VSX verification."),
             Self::Signature(code) => write!(f, "Signature verification failed with '{code}' error."),
             Self::StoreDisabled(id, store) => write!(f, "The extension '{id}' cannot be installed because its store '{store}' is disabled."),
             Self::StoreRemoved(id, store) => write!(f, "The extension '{id}' cannot be installed because its store '{store}' was removed."),
@@ -718,7 +720,7 @@ impl Gallery {
     pub fn download(&self, extension: &GalleryExtension, operation: Operation, folder: &Path, verify_signature: bool) -> anyhow::Result<PathBuf> {
         let (location, code) = self.download_and_verify(extension, operation, folder, verify_signature)?;
         let required = self.store.signing().is_some_and(|signing| signing.requires(extension.private));
-        check_verification(code, required).inspect_err(|_| drop(std::fs::remove_file(&location)))?;
+        check_verification(code, required, extension.signature.is_some()).inspect_err(|_| drop(std::fs::remove_file(&location)))?;
         Ok(location)
     }
 
@@ -785,10 +787,11 @@ impl Gallery {
 
 /// The check in `downloadExtension`: anything but `Success` refuses the install, `NotSigned` only when the store's
 /// signing capability `required` a signature.
-fn check_verification(code: Option<VerificationCode>, required: bool) -> anyhow::Result<()> {
+fn check_verification(code: Option<VerificationCode>, required: bool, has_signature: bool) -> anyhow::Result<()> {
     match code {
         None | Some(VerificationCode::Success) => Ok(()),
         Some(VerificationCode::NotSigned) if !required => Ok(()),
+        Some(VerificationCode::NotSigned) if has_signature => bail!(InstallError::MissingGalleryKey),
         Some(code) => bail!(InstallError::Signature(code.name())),
     }
 }

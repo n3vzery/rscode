@@ -422,11 +422,15 @@ impl OpenEditor {
         Some(pending)
     }
 
-    /// This editor's own cached textual occurrences of `word` at `version`, if its query ran: the
-    /// fallback a declined provider answer restores, never the highlights another editor published
-    /// into this one, which belong to that editor's cursor.
-    pub fn cached_word_query(&self, version: u32, word: &str) -> Option<Vec<(usize, std::ops::Range<usize>)>> {
-        self.word_query.as_ref().filter(|(queried, queried_word, _)| *queried == version && queried_word == word).map(|(_, _, found)| found.clone())
+    /// The textual fallback for this editor's current cursor. Its displayed highlights may instead
+    /// belong to another editor of the same model.
+    pub fn cached_word_query(&self) -> Option<&[(usize, std::ops::Range<usize>)]> {
+        let word = self.highlight_word()?;
+        self.cached_occurrences(self.text_model().version_id, &word)
+    }
+
+    fn cached_occurrences(&self, version: u32, word: &str) -> Option<&[(usize, std::ops::Range<usize>)]> {
+        self.word_query.as_ref().filter(|(queried, queried_word, _)| *queried == version && queried_word == word).map(|(_, _, found)| found.as_slice())
     }
 
     fn refresh_highlights_inner(&mut self) -> Option<(u32, String)> {
@@ -446,8 +450,8 @@ impl OpenEditor {
             return None;
         };
         let version = self.text_model().version_id;
-        if let Some((_, _, found)) = self.word_query.as_ref().filter(|(queried, queried_word, _)| *queried == version && *queried_word == word) {
-            self.set_highlights(found.clone());
+        if let Some(found) = self.cached_occurrences(version, &word) {
+            self.set_highlights(found.to_vec());
             return None;
         }
         Some((version, word))

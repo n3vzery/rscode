@@ -9,7 +9,7 @@ use std::rc::Weak;
 use std::time::Duration;
 
 use futures::channel::oneshot;
-use gpui::{Context, Rgba, Task, Window};
+use gpui::{AppContext, Context, Rgba, Task, Window};
 use serde_json::{Value, json};
 
 use super::Workbench;
@@ -76,12 +76,18 @@ pub(super) struct DocumentHighlights {
     /// document synchronously in render would stall the UI on large files. A newer scan of the
     /// same editor replaces (and cancels) the older one.
     textual: Vec<(u32, Weak<RefCell<TextModel>>, Task<()>)>,
-    /// The provider answered the stored query with an explicit empty array: it owns the display
-    /// (no highlights) until the query changes, so a background textual scan landing after it
-    /// fills the cache only and does not take ownership back. Empty `ranges` alone cannot say
-    /// this: a declined answer leaves them empty too and restores the textual fallback.
-    provider_empty: bool,
+    /// The answer for the stored key. A declined request uses the text scan, even if it is
+    /// still running. A provided list owns the display even when empty.
+    provider_answer: ProviderAnswer,
     _request: Option<Task<()>>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ProviderAnswer {
+    #[default]
+    Unanswered,
+    Declined,
+    Provided,
 }
 
 impl Workbench {
@@ -226,7 +232,7 @@ impl Workbench {
                 editor.clear_highlights();
                 self.document_highlights.key = None;
                 self.document_highlights.ranges.clear();
-                self.document_highlights.provider_empty = false;
+                self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
                 self.document_highlights._request = None;
                 self.share_highlights_with_model_editors();
                 self.document_highlights.has_query = false;
@@ -310,7 +316,7 @@ impl Workbench {
         }
         self.document_highlights.key = None;
         self.document_highlights.ranges.clear();
-        self.document_highlights.provider_empty = false;
+        self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
         self.document_highlights._request = None;
         self.document_highlights.has_query = false;
         self.document_highlights.shared = None;
@@ -385,7 +391,7 @@ impl Workbench {
         if active.is_some() {
             self.document_highlights.key = None;
             self.document_highlights.ranges.clear();
-            self.document_highlights.provider_empty = false;
+            self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
             self.document_highlights._request = None;
         }
         for (id, off) in values {
@@ -467,9 +473,10 @@ impl Workbench {
     /// The editor `id` names for a highlights write: the active group's editors and the models
     /// first, then the inactive groups', as every write here looks it up.
     fn highlights_editor_mut(&mut self, id: u32) -> Option<&mut OpenEditor> {
-        match self.editors.code_editor_mut(id) {
-            Some(editor) => Some(editor),
-            None => self.editors.other_groups.iter_mut().flat_map(|group| &mut group.editors).find(|editor| editor.model_id == id),
+        if self.editors.editor_by_id(id).is_some() {
+            self.editors.code_editor_mut(id)
+        } else {
+            self.editors.other_groups.iter_mut().flat_map(|group| &mut group.editors).find(|editor| editor.model_id == id)
         }
     }
 
@@ -492,7 +499,7 @@ impl Workbench {
             loop {
                 let start = lines.len();
                 let chunk = workbench.update(cx, |workbench, _| {
-                    let editor = workbench.highlights_editor_mut(id)?;
+                    let editor = workbench.editors.editor_by_id(id).or_else(|| workbench.editors.other_groups.iter().flat_map(|group| &group.editors).find(|editor| editor.model_id == id))?;
                     if editor.text_model().version_id != version || editor.highlight_word().as_deref() != Some(&word) || !scanned_model.upgrade().is_some_and(|model| std::rc::Rc::ptr_eq(&model, &editor.model)) {
                         return None;
                     }
@@ -535,7 +542,7 @@ impl Workbench {
         // A running query, its settled ranges, or its explicit empty answer own the display: the
         // scan fills the textual cache only, it does not overwrite the provider's marks or the
         // empty display an explicit empty answer left.
-        let provider_owns = active && (self.document_highlights._request.is_some() || !self.document_highlights.ranges.is_empty() || self.document_highlights.provider_empty);
+        let provider_owns = active && (self.document_highlights._request.is_some() || !self.document_highlights.ranges.is_empty() || self.document_highlights.provider_answer == ProviderAnswer::Provided);
         let key = self.document_highlights.key;
         let Some(editor) = self.highlights_editor_mut(id) else { return };
         if editor.text_model().version_id != version || editor.highlight_word().as_deref() != Some(&word) || !model.upgrade().is_some_and(|model| std::rc::Rc::ptr_eq(&model, &editor.model)) {
@@ -549,7 +556,7 @@ impl Workbench {
         }
         editor.apply_word_query(version, word, found);
         let drop_key = active && key == Some((id, version, editor.selection().head));
-        if drop_key {
+        if drop_key && self.document_highlights.provider_answer == ProviderAnswer::Unanswered {
             // The render that scheduled the scan stored the query key and found no highlights to
             // query the providers with: drop it so the next render asks them, taking these textual
             // occurrences as the fallback a declined answer restores.
@@ -660,7 +667,7 @@ impl Workbench {
             let abandoned = self.abandoned_publication();
             let previous = self.document_highlights.model.take().expect("checked above");
             self.document_highlights.ranges.clear();
-            self.document_highlights.provider_empty = false;
+            self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
             self.document_highlights.key = None;
             self.document_highlights.returned = None;
             self.document_highlights._request = None;
@@ -680,7 +687,7 @@ impl Workbench {
         if !focused && !self.document_highlights.has_query {
             self.editors.active_mut().expect("checked above").clear_highlights();
             self.document_highlights.ranges.clear();
-            self.document_highlights.provider_empty = false;
+            self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
             self.document_highlights._request = None;
             return;
         }
@@ -688,7 +695,7 @@ impl Workbench {
         // No textual word at the cursor: the query is cleared (`_stopAll`).
         if editor.highlights.is_empty() {
             self.document_highlights.ranges.clear();
-            self.document_highlights.provider_empty = false;
+            self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
             self.document_highlights._request = None;
             return;
         }
@@ -711,37 +718,27 @@ impl Workbench {
             return;
         };
         let editor = self.editors.active_mut().expect("checked above");
-        // The fallback a declined answer restores is this editor's own textual query, never the
-        // highlights it currently shows: a split taking over without a cursor move shows the
-        // previous active editor's published marks, and republishing those on decline would keep
-        // another cursor's occurrences. On a cache miss the scan runs in the background and fills
-        // the cache (or the display, if the decline lands first).
-        let version = editor.text_model().version_id;
-        let word = editor.highlight_word();
-        let textual = word.as_deref().and_then(|word| editor.cached_word_query(version, word));
-        let id = editor.model_id;
-        editor.clear_highlights();
-        let textual = match textual {
-            Some(textual) => textual,
-            None => {
-                self.refresh_highlights_in_background(id, cx);
-                Vec::new()
-            }
-        };
-        let editor = self.editors.active_mut().expect("checked above");
         // The model the query was asked for, by identity: the key alone does not name it, a peek editor
         // keeps its id across files, so the answer is checked against this model, not the stored one a
         // render may already have moved to the next file.
         let model = std::rc::Rc::downgrade(&editor.model);
+        // A split can still display another cursor's marks. Start its own scan on a cache miss,
+        // leaving the fallback in the cache until a provider actually declines.
+        let id = editor.model_id;
+        let needs_scan = editor.cached_word_query().is_none();
+        editor.clear_highlights();
+        if needs_scan {
+            self.refresh_highlights_in_background(id, cx);
+        }
         self.document_highlights.ranges.clear();
-        self.document_highlights.provider_empty = false;
+        self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
         self.document_highlights._request = Some(cx.spawn(async move |workbench, cx| {
             let answer = request.await;
-            let _ = workbench.update(cx, |workbench, cx| workbench.document_highlights_answered(key, model, answer, textual, cx));
+            let _ = workbench.update(cx, |workbench, cx| workbench.document_highlights_answered(key, model, answer, cx));
         }));
     }
 
-    fn document_highlights_answered(&mut self, key: Option<(u32, u32, Position)>, model: Weak<RefCell<TextModel>>, highlights: Option<Vec<Value>>, textual: Vec<(usize, Range<usize>)>, cx: &mut Context<Self>) {
+    fn document_highlights_answered(&mut self, key: Option<(u32, u32, Position)>, model: Weak<RefCell<TextModel>>, highlights: Option<Vec<Value>>, cx: &mut Context<Self>) {
         // The answer belongs to the model the query was asked for: a peek editor that switched files
         // before this reply keeps its id, and the new file can share the version and cursor, so the key
         // alone would accept the old file's ranges into it on either answer path. The render-time model
@@ -762,16 +759,19 @@ impl Workbench {
             // turning it back on asks again instead of reusing this answer's key.
             self.document_highlights.key = None;
             self.document_highlights.ranges.clear();
-            self.document_highlights.provider_empty = false;
+            self.document_highlights.provider_answer = ProviderAnswer::Unanswered;
             self.document_highlights.has_query = false;
             return;
         }
         let Some(highlights) = highlights else {
-            self.document_highlights.provider_empty = false;
+            self.document_highlights.provider_answer = ProviderAnswer::Declined;
+            // The scan may have filled the cache while the provider was pending. A scan still
+            // running will publish its own result when it lands.
+            let textual = editor.cached_word_query().unwrap_or_default().to_vec();
             editor.set_highlights(textual);
             return cx.notify();
         };
-        self.document_highlights.provider_empty = highlights.is_empty();
+        self.document_highlights.provider_answer = ProviderAnswer::Provided;
         let document = editor.document();
         let lines = &document.lines;
         let mut ranges = Vec::new();

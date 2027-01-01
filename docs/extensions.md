@@ -80,6 +80,7 @@ A VSIX and a store response are untrusted input. A VSIX is a zip an attacker can
 
 The signature is not upstream's scheme. Upstream checks a PKCS#7 signature chained to Microsoft's certificates with `@vscode/vsce-sign`. Open VSX signs with Ed25519, so `exthost/src/sign.rs::verify` checks that `.signature.sig` signs the VSIX bytes with the version's public key, then that `.signature.manifest` names the size and SHA-256 of the package and of every entry, and answers upstream's `ExtensionSignatureVerificationCode` names.
 
+- When a signature is required and the gallery supplies a signature archive without the Open VSX public key, the install fails with a missing-key explanation. This includes the Visual Studio Marketplace.
 - The public key's URL comes from the same store response as the VSIX's. The signature proves the file is the one the store signed, and no more: the root of trust is the TLS connection to the store. There is no pinned key and no certificate chain.
 - A VSIX from disk has no signature. It gets the install and extract checks only, as upstream.
 - Install Anyway, the prompt of Install on a gallery extension that has no signature (`install_unsigned`), runs the same path with verification off (`install_from_gallery_verifying`). It shows only where the store requires a signature (`exthost/src/stores/mod.rs::Stores::requires_signature`).

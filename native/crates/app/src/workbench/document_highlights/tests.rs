@@ -92,12 +92,8 @@ fn occurrences_highlight_off_highlights_nothing_in_the_workbench(cx: &mut TestAp
 }
 
 
-/// Re-enabling `editor.occurrencesHighlight` after the file opened while `off` runs the uncached
-/// textual scan in the background, not in the render that applies the setting: no scan happens on
-/// this thread, the highlights land once it finishes, and the provider query follows without a
-/// cursor move. The inactive group and the language change take the same path, covered by
-/// `occurrences_highlight_off_clears_an_inactive_group_showing_another_file` and
-/// `a_language_change_retires_the_completed_highlights` restoring without a cursor move.
+/// After a cursor move while highlighting is off, the render that re-enables it queues a
+/// background scan. The provider query follows the scan without another cursor move.
 #[gpui::test]
 fn re_enabling_highlights_scans_in_the_background(cx: &mut TestAppContext) {
     let (workbench, cx, receiver, _) = open(cx, "highlights-reenable-background", "foo\nbar foo\nfoo\n");
@@ -115,8 +111,13 @@ fn re_enabling_highlights_scans_in_the_background(cx: &mut TestAppContext) {
     workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
     let scans = crate::editor::OCCURRENCE_SCANS.with(std::cell::Cell::get);
     set(&workbench, cx, "singleFile");
+    workbench.update_in(cx, |workbench, window, cx| {
+        // GPUI's test scheduler can run background work on this thread once we drain it.
+        workbench.refresh_document_highlights(window, cx);
+        assert_eq!(crate::editor::OCCURRENCE_SCANS.with(std::cell::Cell::get), scans, "the re-enable render scans nothing synchronously");
+        assert_eq!(workbench.document_highlights.textual.len(), 1, "the render queues the uncached scan");
+    });
     cx.run_until_parked();
-    assert_eq!(crate::editor::OCCURRENCE_SCANS.with(std::cell::Cell::get), scans, "the re-enable render and the landed scan scan nothing on this thread");
     let pending: Vec<_> = receiver.try_iter().filter(|message| message.method == "$provideDocumentHighlights").collect();
     assert_eq!(pending.len(), 1, "the landed scan lets the provider query start without a cursor move");
     for call in pending {
@@ -373,12 +374,12 @@ fn a_reply_after_turning_off_writes_no_marks(cx: &mut TestAppContext) {
         let key = workbench.document_highlights.key;
         assert!(key.is_some(), "the query is still pending");
         let model = workbench.document_highlights.model.clone().expect("the query recorded its model");
-        workbench.document_highlights_answered(key, model.clone(), Some(vec![json!({ "range": range(1, 1, 4), "kind": 2 }), json!({ "range": range(3, 1, 4), "kind": 1 })]), vec![(1, 0..3)], cx);
+        workbench.document_highlights_answered(key, model.clone(), Some(vec![json!({ "range": range(1, 1, 4), "kind": 2 }), json!({ "range": range(3, 1, 4), "kind": 1 })]), cx);
         assert!(workbench.editors.active().unwrap().highlights.is_empty(), "the provider's marks are not written while off");
         assert!(workbench.document_highlights.ranges.is_empty(), "no ranges are stored for the share while off");
         assert!(workbench.document_highlights.key.is_none(), "the query is retired");
         // A declined answer writes no textual fallback either.
-        workbench.document_highlights_answered(key, model, None, vec![(1, 0..3)], cx);
+        workbench.document_highlights_answered(key, model, None, cx);
         assert!(workbench.editors.active().unwrap().highlights.is_empty(), "the textual fallback is not written while off");
     });
     cx.run_until_parked();
@@ -446,7 +447,7 @@ fn a_second_focus_return_after_a_null_answer_asks_nothing(cx: &mut TestAppContex
     workbench.update(cx, |workbench, cx| {
         let key = workbench.document_highlights.key;
         let model = workbench.document_highlights.model.clone().expect("the query recorded its model");
-        workbench.document_highlights_answered(key, model, None, vec![(1, 0..3)], cx);
+        workbench.document_highlights_answered(key, model, None, cx);
     });
     cx.run_until_parked();
     assert_eq!(shown(cx), [1, 1], "the settled null answer restores the textual fallback: {:?}", shown(cx));
@@ -542,13 +543,13 @@ fn a_reply_for_the_previous_peek_file_writes_nothing_into_the_new_one(cx: &mut T
         workbench.editors.drawn = Some(peek.model_id);
         workbench.document_highlights.key = key;
         workbench.document_highlights._request = Some(cx.spawn(async move |_, _| {}));
-        workbench.document_highlights_answered(key, previous.clone(), Some(vec![json!({ "range": range(1, 1, 4), "kind": 2 }), json!({ "range": range(3, 1, 4), "kind": 1 })]), vec![(1, 4..7)], cx);
+        workbench.document_highlights_answered(key, previous.clone(), Some(vec![json!({ "range": range(1, 1, 4), "kind": 2 }), json!({ "range": range(3, 1, 4), "kind": 1 })]), cx);
         let peek = workbench.editors.peek_editor(crate::editor::PeekOwner::References).unwrap();
         assert_eq!(peek.highlights, [(0, 0..3), (1, 0..3)], "the previous file's ranges are not written into the new file");
         assert!(workbench.document_highlights.ranges.is_empty(), "no ranges of the previous file are stored");
         assert!(workbench.document_highlights._request.is_some(), "the pending state stays for the render to reconcile");
         // A declined answer writes no textual fallback of the previous file either.
-        workbench.document_highlights_answered(key, previous, None, vec![(1, 4..7)], cx);
+        workbench.document_highlights_answered(key, previous, None, cx);
         let peek = workbench.editors.peek_editor(crate::editor::PeekOwner::References).unwrap();
         assert_eq!(peek.highlights, [(0, 0..3), (1, 0..3)], "the previous file's textual fallback is not written either");
         workbench.document_highlights._request = None;
@@ -734,6 +735,77 @@ fn word_highlight_trigger_command_refreshes_highlights(cx: &mut TestAppContext) 
     assert_eq!(highlights(&workbench, cx), [(1, 4..7)]);
 }
 
+/// wordHighlighter.ts `getOccurrencesAtPosition`: when the scan finishes first, only a declined
+/// provider answer restores the cached occurrences. An explicit empty array suppresses them.
+#[gpui::test]
+fn a_scan_before_the_provider_answer_restores_only_a_declined_query(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "highlights-scan-before-answer", "foo\nbar foo\nfoo\n");
+    run(&workbench, cx, "workbench.action.splitEditorRight");
+    workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
+    for (reply, expected) in [(Value::Null, vec![(1, 0..3)]), (json!([]), Vec::new())] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            // Each split takes over with shared marks and no cached query for its own cursor.
+            let group = workbench.editors.other_groups[0].id;
+            let split = &mut workbench.editors.other_groups[0].editors[0];
+            split.occurrences_highlight_off = true;
+            split.set_selections(vec![Selection::caret(Position::new(1, 0))]);
+            workbench.share_highlights_with_model_editors();
+            workbench.activate_group(group);
+            workbench.refresh_document_highlights(window, cx);
+            assert_eq!(workbench.document_highlights.textual.len(), 1, "the split needs a scan");
+            assert!(workbench.document_highlights._request.is_some());
+        });
+        // Drain the scan while the host still holds the provider reply.
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert!(workbench.document_highlights.textual.is_empty());
+            assert!(workbench.document_highlights._request.is_some());
+            let editor = workbench.editors.active().unwrap();
+            assert!(editor.highlights.is_empty(), "the pending provider owns the display");
+            assert_eq!(editor.cached_word_query().unwrap(), &[(1, 0..3)]);
+        });
+        answer_each(&receiver, vec![reply], cx);
+        workbench.read_with(cx, |workbench, _| {
+            for editor in workbench.editors.all_tabs() {
+                assert_eq!(editor.highlights, expected);
+            }
+        });
+    }
+}
+
+/// A decline before the textual scan completes settles the same query. Publishing the scan
+/// must neither start another provider call nor leave the other split with the old word.
+#[gpui::test]
+fn a_decline_before_the_scan_keeps_the_query_and_shares_the_fallback(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "highlights-decline-before-scan", "foo\nbar foo\nfoo\n");
+    run(&workbench, cx, "workbench.action.splitEditorRight");
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]);
+        let group = workbench.editors.other_groups[0].id;
+        let split = &mut workbench.editors.other_groups[0].editors[0];
+        split.occurrences_highlight_off = true;
+        split.set_selections(vec![Selection::caret(Position::new(1, 0))]);
+        workbench.share_highlights_with_model_editors();
+        workbench.activate_group(group);
+        workbench.refresh_document_highlights(window, cx);
+        assert!(workbench.document_highlights._request.is_some());
+        assert_eq!(workbench.document_highlights.textual.len(), 1);
+        let key = workbench.document_highlights.key;
+        let model = std::rc::Rc::downgrade(&workbench.editors.active().unwrap().model);
+        workbench.document_highlights_answered(key, model, None, cx);
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.refresh_document_highlights(window, cx);
+        assert!(workbench.document_highlights.textual.is_empty());
+        assert!(workbench.document_highlights._request.is_none());
+        for editor in workbench.editors.all_tabs() {
+            assert_eq!(editor.highlights, vec![(1, 0..3)]);
+        }
+    });
+    assert_eq!(receiver.try_iter().filter(|message| message.method == "$provideDocumentHighlights").count(), 1);
+}
+
 /// An explicit empty provider answer owns the display: a background textual scan landing after it
 /// fills the cache only and does not restore the textual occurrences or drop the query key.
 #[gpui::test]
@@ -807,9 +879,12 @@ fn a_setting_change_keeps_the_publication_for_the_switch(cx: &mut TestAppContext
 fn a_scan_after_the_blur_and_a_closed_editor_scan_are_dropped(cx: &mut TestAppContext) {
     let (workbench, cx, _receiver, _) = open(cx, "highlights-blur-scan", "foo\nbar foo\nfoo\n");
     workbench.update(cx, |workbench, cx| {
-        // An uncached word, so the scan is scheduled rather than settled from the cache.
-        workbench.editors.active_mut().unwrap().set_selections(vec![Selection::caret(Position::new(1, 0))]);
-        let id = workbench.editors.active().unwrap().model_id;
+        // Move while highlighting is off so set_selections leaves the new word uncached.
+        let editor = workbench.editors.active_mut().unwrap();
+        editor.occurrences_highlight_off = true;
+        editor.set_selections(vec![Selection::caret(Position::new(1, 0))]);
+        editor.occurrences_highlight_off = false;
+        let id = editor.model_id;
         workbench.refresh_highlights_in_background(id, cx);
         assert_eq!(workbench.document_highlights.textual.len(), 1, "the scan is scheduled");
         workbench.occurrences_highlight_blurred();

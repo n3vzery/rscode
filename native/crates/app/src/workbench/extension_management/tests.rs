@@ -353,6 +353,18 @@ fn the_stores_follow_the_setting(cx: &mut TestAppContext) {
     });
 }
 
+#[test]
+fn a_missing_gallery_key_uses_the_signature_message_in_the_active_language() {
+    let error = anyhow::Error::new(exthost::stores::vscode::InstallError::MissingGalleryKey);
+    assert!(super::install_error(&error).contains("public key"));
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/platform/extensionManagement/node/extensionManagementService": {
+            "signature verification failed": "Signaturkontrollen mislyktes med feilen {0}."
+        }
+    }));
+    assert_eq!(super::install_error(&error), "Signaturkontrollen mislyktes med feilen MissingOpenVSXPublicKey.");
+}
+
 #[gpui::test]
 fn failed_install_uses_the_gallery_message_and_preserves_the_id(cx: &mut TestAppContext) {
     let _pack = crate::nls::test_pack::set(json!({

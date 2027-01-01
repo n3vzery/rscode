@@ -882,7 +882,7 @@ pub struct OpenEditor {
     cursor_states: cursor_undo::CursorStates,
     /// Occurrences of the word at the cursor, by line and char range.
     pub highlights: Vec<(usize, Range<usize>)>,
-    /// Bumped whenever `highlights` changes through `set_highlights`, `clear_highlights` or `take_highlights`,
+    /// Bumped whenever `highlights` changes through `set_highlights` or `clear_highlights`,
     /// so a per-frame reader can tell an unchanged list from a new one without comparing every occurrence.
     pub highlights_generation: u64,
     /// `editor.occurrencesHighlight` is `off` for this editor (wordHighlighter.ts
@@ -997,15 +997,6 @@ impl OpenEditor {
             self.highlights.clear();
             self.highlights_generation = self.highlights_generation.wrapping_add(1);
         }
-    }
-
-    /// Takes the word highlights, bumping `highlights_generation` when there were any.
-    pub fn take_highlights(&mut self) -> Vec<(usize, Range<usize>)> {
-        let highlights = std::mem::take(&mut self.highlights);
-        if !highlights.is_empty() {
-            self.highlights_generation = self.highlights_generation.wrapping_add(1);
-        }
-        highlights
     }
 
     fn new(document: TextDocument, preview: bool, model_id: u32, undo_redo: edit_stack::UndoService) -> Self {
