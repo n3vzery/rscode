@@ -492,6 +492,9 @@ struct Render {
 
 pub struct Term {
     selection: Option<selection::Selection>,
+    /// A write can enter the alternate screen after scrolling the normal one. Resolve
+    /// its anchor when the normal screen is active again, including output after the switch.
+    normal_anchor: Option<(usize, TrackedPoint)>,
     raw: Terminal<'static>,
     config: Config,
     default_colors: Option<DefaultColors>,
@@ -512,7 +515,7 @@ impl Term {
             .and_then(|effects| effects.with_on_render_hold())
             .unwrap();
         raw.set_scrollback_max_bytes(Some(usize::MAX)).unwrap();
-        let mut term = Term { selection: None, raw, config: Config::default(), default_colors: None };
+        let mut term = Term { selection: None, normal_anchor: None, raw, config: Config::default(), default_colors: None };
         term.apply_config(&config);
         term.config = config;
         term
@@ -620,6 +623,29 @@ impl Term {
         }
     }
 
+    /// Parse output and count how many of the old normal-buffer rows fell off the top.
+    /// Neither the capped history length nor Ghostty's page-sized pruning gives this
+    /// distance. Follow the old bottom row until this write completes on the normal
+    /// screen. A resize drops the reference first so it cannot keep a blank row alive.
+    pub fn advance_with_eviction(&mut self, bytes: &[u8]) -> usize {
+        let anchor = self.normal_anchor.take().or_else(|| {
+            if self.active_screen() == Screen::Alternate {
+                return None;
+            }
+            let bottom = self.bottommost_line();
+            Some((self.history_size() + bottom.0 as usize, self.track(Point::new(bottom, Column(0)))))
+        });
+        self.advance(bytes);
+        if self.active_screen() == Screen::Alternate {
+            self.normal_anchor = anchor;
+            return 0;
+        }
+        let Some((old_row, anchor)) = anchor else { return 0 };
+        let Some(point) = self.tracked_point(&anchor) else { return old_row + 1 };
+        let new_row = self.history_size() as i64 + i64::from(point.line.0);
+        old_row.saturating_sub(new_row as usize)
+    }
+
     fn active_screen(&self) -> Screen {
         self.raw.active_screen().unwrap()
     }
@@ -630,11 +656,13 @@ impl Term {
 
     /// RIS: the screens, modes and colors back to their defaults.
     pub fn reset(&mut self) {
+        self.normal_anchor = None;
         self.raw.reset();
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.selection = None;
+        self.normal_anchor = None;
         let size = self.handler().size;
         self.raw.resize(cols.max(1), rows.max(1), size.cell_width, size.cell_height).unwrap();
         let size = &mut self.handler().size;

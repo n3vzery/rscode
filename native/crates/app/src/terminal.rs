@@ -30,7 +30,7 @@ pub mod serialize_html;
 pub mod shell_integration;
 pub mod skip_shell;
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -134,7 +134,10 @@ pub struct TerminalInstance {
     /// commandDetectionCapability.ts `commands`: the finished commands of this session, oldest first.
     pub commands: Vec<FinishedCommand>,
     /// (Last surviving row, index in `commands`). The cursor can move up between commands.
-    marked_commands: BinaryHeap<(i64, usize)>,
+    /// The two ends give the commands lost to scrollback eviction and to a display erase.
+    marked_commands: BTreeSet<(i64, usize)>,
+    /// The logical row at the top of the buffer. Moving it shifts all markers at once.
+    command_origin: i64,
     #[cfg(test)]
     erase_visits: usize,
     /// The bytes of output that `commands` keep, and how many of the oldest keep none: a trim starts past them.
@@ -183,7 +186,8 @@ pub struct TerminalStatus {
     pub tooltip: Option<std::borrow::Cow<'static, str>>,
 }
 
-/// `ITerminalCommand`: lines are absolute buffer lines, as `BufferPoint` counts them.
+/// `ITerminalCommand`: marker rows count from the start of the session. Resolve them
+/// through `TerminalInstance::command_row` before using them as buffer lines.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FinishedCommand {
     pub command: String,
@@ -217,13 +221,12 @@ impl FinishedCommand {
         [self.prompt_line, self.command_line, self.executed_line, self.end_line].into_iter().flatten().max()
     }
 
-    fn erase_lines(&mut self, erase: Erase, history: i64) {
+    fn erase_lines(&mut self, erase: Erase, boundary: i64) {
         for line in self.lines_mut() {
-            *line = match (*line, erase) {
-                (Some(row), Erase::Display) if row < history => Some(row),
-                (Some(row), Erase::Scrollback) if row >= history => Some(row - history),
-                _ => None,
-            };
+            *line = line.filter(|&row| match erase {
+                Erase::Display => row < boundary,
+                Erase::Scrollback => row >= boundary,
+            });
         }
     }
 }
@@ -336,7 +339,8 @@ impl TerminalInstance {
             shell_type: None,
             prompt_input: prompt_input::PromptInputModel::default(),
             commands: Vec::new(),
-            marked_commands: BinaryHeap::new(),
+            marked_commands: BTreeSet::new(),
+            command_origin: 0,
             #[cfg(test)]
             erase_visits: 0,
             finished_output: 0,
@@ -477,7 +481,7 @@ impl TerminalInstance {
                 self.clipboard_sequence(data);
             }
             let cursor = self.buffer_cursor();
-            let command_start = self.shell_integration.command_start_point(self.current.prompt_line, self.current.command_line);
+            let command_start = self.shell_integration.command_start_point(self.command_row(self.current.prompt_line), self.command_row(self.current.command_line));
             input_changed |= self.prompt_sequence(&sequence.payload, cursor);
             for event in self.shell_integration.handle(&sequence.payload, cursor) {
                 let event = match event {
@@ -547,7 +551,7 @@ impl TerminalInstance {
 
     fn push_finished_command(&mut self, command: FinishedCommand) {
         if let Some(last) = command.last_line() {
-            self.marked_commands.push((last, self.commands.len()));
+            self.marked_commands.insert((last, self.commands.len()));
         }
         self.finished_output += command.output.len();
         self.commands.push(command);
@@ -595,24 +599,25 @@ impl TerminalInstance {
             return false;
         }
         let mut args = pt.split(';');
+        let row = self.command_origin + cursor.line;
         match args.next() {
             Some("A") => {
-                self.current = FinishedCommand { prompt_line: Some(cursor.line), ..FinishedCommand::default() };
+                self.current = FinishedCommand { prompt_line: Some(row), ..FinishedCommand::default() };
                 false
             }
             Some("B") => {
-                self.current.command_line = Some(cursor.line);
+                self.current.command_line = Some(row);
                 self.prompt_input.command_start(&self.term, cursor)
             }
             Some("C") => {
-                self.current.executed_line = Some(cursor.line);
+                self.current.executed_line = Some(row);
                 self.current.executed_column = Some(cursor.column);
                 self.current.executed_timestamp.get_or_insert_with(now_ms);
                 self.prompt_input.command_executed();
                 true
             }
             Some("D") => {
-                self.current.end_line = Some(cursor.line);
+                self.current.end_line = Some(row);
                 self.prompt_input.command_finished();
                 true
             }
@@ -642,23 +647,29 @@ impl TerminalInstance {
         };
         self.term.set_default_colors(DefaultColors { palette: colors.palette.map(rgb), foreground: rgb(colors.foreground), background: rgb(colors.background), cursor: rgb(colors.cursor) });
         self.term.set_cell_size(self.cell_size.0 as u32, self.cell_size.1 as u32);
-        // As in commandDetectionCapability.ts's CSI handler, sample the active screen and
-        // history just before J takes effect. Each J goes to the parser with the next slice.
+        // Isolate J so the marker cut sees what the parser actually erased. A complete
+        // erase at an OSC 133 prompt can save the screen to scrollback (Ctrl+L).
         let mut scan = self.erase_scan;
         let bytes = text.as_bytes();
         let mut fed = 0;
+        let mut previous = None;
         for (offset, erase) in scan.scan(text) {
-            if fed < offset {
-                self.term.advance(&bytes[fed..offset]);
+            // The common unsplit CSI needs only one parser write.
+            let prefix = &bytes[fed..offset];
+            let start = if prefix.ends_with(b"\x1b[2") || prefix.ends_with(b"\x1b[3") { offset - 3 } else { offset };
+            if start == fed && previous == Some(erase) {
+                // Nothing has been written to the cleared rows since the preceding J.
+                // The parser still gets every CSI, without another eviction probe.
+                self.term.advance(&bytes[start..=offset]);
+            } else {
+                self.advance_output(&bytes[fed..start]);
+                self.advance_erase(&bytes[start..=offset], erase);
             }
-            fed = offset;
-            let history = self.term.history_size() as i64;
-            if (erase != Erase::Scrollback || history > 0) && !self.term.mode().contains(TermMode::ALT_SCREEN) {
-                self.erase_commands(erase, history);
-            }
+            previous = Some(erase);
+            fed = offset + 1;
         }
         self.erase_scan = scan;
-        self.term.advance(&bytes[fed..]);
+        self.advance_output(&bytes[fed..]);
         let effects = self.term.take_effects();
         if !effects.pty_write.is_empty() {
             self.write_to_pty(effects.pty_write, Input::Reply);
@@ -670,46 +681,90 @@ impl TerminalInstance {
         effects.render_hold_released
     }
 
-    /// Keep command indices stable for terminal_output_to_host and open menus and pickers.
-    /// Only commands that still have a marker participate in subsequent erases.
-    fn erase_finished_commands(&mut self, erase: Erase, history: i64) {
-        let mut visit = |index: usize| {
+    fn advance_erase(&mut self, bytes: &[u8], erase: Erase) {
+        let history = self.term.history_size();
+        if (erase == Erase::Scrollback && history == 0) || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.term.advance(bytes);
+            return;
+        }
+        match erase {
+            Erase::Display => {
+                // At most one screen can enter history. Track eviction only if that can
+                // exceed the limit, then cut at the first row still on the display.
+                if history + self.term.screen_lines() > self.term.max_history_size() {
+                    self.advance_output(bytes);
+                } else {
+                    self.term.advance(bytes);
+                }
+                self.erase_commands(erase, self.term.history_size() as i64);
+            }
+            Erase::Scrollback => {
+                self.term.advance(bytes);
+                let removed = history.saturating_sub(self.term.history_size());
+                if removed > 0 {
+                    self.erase_commands(erase, removed as i64);
+                }
+            }
+        }
+    }
+
+    fn advance_output(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.marked_commands.is_empty() && self.current.last_line().is_none()
+            && !matches!(self.current_mark, marks::CurrentMark::Line(_)) && self.navigation_highlight.is_none()
+        {
+            self.term.advance(bytes);
+            return;
+        }
+        let evicted = self.term.advance_with_eviction(bytes);
+        if evicted > 0 {
+            self.erase_commands(Erase::Scrollback, evicted as i64);
+        }
+    }
+
+    /// xterm.js markers follow the buffer and are disposed when their row falls off its top.
+    pub(crate) fn command_row(&self, marker: Option<i64>) -> Option<i64> {
+        marker.filter(|&row| row >= self.command_origin).map(|row| row - self.command_origin)
+    }
+
+    pub(crate) fn command_start_row(&self, command: &FinishedCommand) -> Option<i64> {
+        self.command_row(command.prompt_line).or_else(|| self.command_row(command.command_line))
+    }
+
+    /// Keep indices stable for terminal_output_to_host and open menus and pickers. A
+    /// scroll shifts every surviving row via the shared origin, even for a command
+    /// straddling the cut. Only visit records whose last marker was actually erased.
+    fn erase_finished_commands(&mut self, erase: Erase, boundary: i64) {
+        loop {
+            let (_, index) = match erase {
+                Erase::Display if self.marked_commands.last().is_some_and(|&(row, _)| row >= boundary) => self.marked_commands.pop_last().unwrap(),
+                Erase::Scrollback if self.marked_commands.first().is_some_and(|&(row, _)| row < boundary) => self.marked_commands.pop_first().unwrap(),
+                _ => break,
+            };
             #[cfg(test)]
             {
                 self.erase_visits += 1;
             }
             let command = &mut self.commands[index];
-            command.erase_lines(erase, history);
-            command.last_line()
-        };
-        if erase == Erase::Display && history > 0 {
-            // Stop as soon as the highest row left is in scrollback. A command across the
-            // boundary can still have an earlier prompt there after its output disappears.
-            while self.marked_commands.peek().is_some_and(|&(last, _)| last >= history) {
-                let (_, index) = self.marked_commands.pop().unwrap();
-                if let Some(last) = visit(index) {
-                    self.marked_commands.push((last, index));
-                }
+            command.erase_lines(erase, boundary);
+            if let Some(last) = command.last_line().filter(|&row| row >= self.command_origin) {
+                self.marked_commands.insert((last, index));
             }
-        } else {
-            // Every live marker moves or disappears. Rebuild the heap in its own storage
-            // in linear time instead of popping and pushing each entry separately.
-            let mut markers = std::mem::take(&mut self.marked_commands).into_vec();
-            markers.retain_mut(|(last, index)| {
-                let Some(row) = visit(*index) else { return false };
-                *last = row;
-                true
-            });
-            self.marked_commands = markers.into();
         }
     }
 
     /// commandDetectionCapability.ts `_clearCommandsInViewport`: CSI 2J erases the visible
     /// rows. CSI 3J drops scrollback, shifting the surviving markers up by that many rows.
     fn erase_commands(&mut self, erase: Erase, history: i64) {
-        self.erase_finished_commands(erase, history);
-        self.current.erase_lines(erase, history);
-        self.prompt_input.move_command_start(self.current.command_line);
+        let boundary = self.command_origin + history;
+        if erase == Erase::Scrollback {
+            self.command_origin = boundary;
+        }
+        self.erase_finished_commands(erase, boundary);
+        self.current.erase_lines(erase, boundary);
+        self.prompt_input.move_command_start(self.command_row(self.current.command_line));
         match erase {
             Erase::Display => {
                 if matches!(self.current_mark, marks::CurrentMark::Line(line) if line >= history) {
@@ -995,11 +1050,11 @@ impl TerminalInstance {
             self.erase_finished_commands(Erase::Display, 0);
             self.current_mark = marks::CurrentMark::Bottom;
             self.navigation_highlight = None;
-            let kept = self.term.history_size() as i64 + cursor.line.0 as i64;
+            let kept = self.command_origin + self.term.history_size() as i64 + cursor.line.0 as i64;
             for line in self.current.lines_mut() {
-                *line = (*line == Some(kept)).then_some(0);
+                *line = (*line == Some(kept)).then_some(self.command_origin);
             }
-            self.prompt_input.move_command_start(self.current.command_line);
+            self.prompt_input.move_command_start(self.command_row(self.current.command_line));
         }
         self.scroll(Scroll::Bottom);
         // SU (no scrollback in a full scroll region), ED 3 and CUP, as xterm.js `clear` moves the lines.
@@ -1011,7 +1066,12 @@ impl TerminalInstance {
 
     /// The settings xterm.js reads live (`scrollback`, `wordSeparators`, `cursorStyle`, `vtExtensions`) changed.
     pub fn configure(&mut self, config: Config) {
+        let history = self.term.history_size();
         self.term.set_options(config);
+        let evicted = history.saturating_sub(self.term.history_size());
+        if evicted > 0 && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.erase_commands(Erase::Scrollback, evicted as i64);
+        }
     }
 
     pub fn scroll(&mut self, scroll: Scroll) {

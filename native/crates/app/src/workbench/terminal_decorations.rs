@@ -94,9 +94,9 @@ impl Workbench {
         // xtermTerminal.ts `getSelectionAsHtml(command)`: the rows after the prompt, the output as the plain text.
         self.commands.register("terminal.copyOutputAsHtml", |workbench, args, _, cx| {
             let Some((instance, command)) = workbench.decorated_command(&args) else { return Outcome::done() };
-            let (Some(start), Some(end)) = (command.prompt_line.or(command.command_line), command.end_line) else { return Outcome::done() };
-            let (colors, family, size) = workbench.terminal_html_style();
             let Some(terminal) = workbench.terminal_view.instance(instance) else { return Outcome::done() };
+            let (Some(start), Some(end)) = (terminal.command_start_row(&command), terminal.command_row(command.end_line)) else { return Outcome::done() };
+            let (colors, family, size) = workbench.terminal_html_style();
             let html = terminal.serialize_html((start + 1, 0), (end - 1, usize::MAX), &colors.palette, &family, size);
             cx.write_to_clipboard(ClipboardItem::new_string(command.output.trim_end().to_owned()));
             crate::clipboard::write_html(&html, cx);
@@ -364,8 +364,8 @@ impl Workbench {
         if self.setting("terminal.integrated.shellIntegration.quickFixEnabled") == json!(false) {
             return None;
         }
-        let shown = self.terminal_view.quick_fixes.shown.get(&id)?;
-        let row = shown.line - viewport_y;
+        let (shown, line) = self.live_terminal_quick_fixes(id)?;
+        let row = line - viewport_y;
         if !(0..rows).contains(&row) {
             return None;
         }

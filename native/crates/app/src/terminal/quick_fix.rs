@@ -186,7 +186,7 @@ impl TerminalInstance {
     /// terminalCommand.ts `getOutputMatch`: the output's lines from the anchor, each tested alone, until `length`
     /// lines are read; the first that matches gives the match.
     pub fn output_match(&self, command: &FinishedCommand, matcher: &OutputMatcher) -> Option<OutputMatch> {
-        let (start, end) = (command.executed_line?.max(0), command.end_line?);
+        let (start, end) = (self.command_row(command.executed_line)?, self.command_row(command.end_line)?);
         let mut lines: Vec<String> = Vec::new();
         let mut found: Option<(String, usize)> = None;
         let note = |lines: &mut Vec<String>, index: usize, found: &mut Option<(String, usize)>| {
@@ -230,7 +230,7 @@ impl TerminalInstance {
 
     /// commandDetectionCapability.ts `getLinesForCommand`, for an extension's matcher.
     pub fn lines_for_command(&self, command: &FinishedCommand, matcher: &OutputMatcher) -> Option<Vec<String>> {
-        let (start, end) = (command.executed_line?, command.end_line?);
+        let (start, end) = (self.command_row(command.executed_line)?, self.command_row(command.end_line)?);
         let mut lines: Vec<String> = Vec::new();
         if matcher.anchor_bottom {
             let mut line = end - matcher.offset;

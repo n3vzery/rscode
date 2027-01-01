@@ -26,15 +26,14 @@ const NPM_AUDIT_PATTERN: &str = r"vulnerabilit(?:y|ies)([\s\S]{0,2000})";
 pub(super) struct TerminalQuickFixes {
     /// `$registerQuickFixProvider`: provider id and its extension.
     providers: Vec<(String, String)>,
-    /// The fixes of each instance's last command: its index in `commands`, the buffer line of the light bulb.
-    pub(super) shown: std::collections::HashMap<u32, Shown>,
+    /// The fixes of each instance's last command, keyed by terminal id.
+    shown: std::collections::HashMap<u32, Shown>,
     /// How many `_terminal.runQuickFix.<n>` commands the decoration menu has registered.
     menu_commands: usize,
 }
 
 pub(super) struct Shown {
-    pub command: usize,
-    pub line: i64,
+    command: usize,
     pub fixes: Rc<Vec<QuickFix>>,
 }
 
@@ -106,30 +105,34 @@ impl Workbench {
     /// builtin fixes and the providers' answers, if any, replace them.
     pub(super) fn terminal_command_finished_quick_fixes(&mut self, id: u32, cx: &mut Context<Self>) {
         let Some(instance) = self.terminal_view.instance(id) else { return };
-        let Some(command) = instance.commands.last().cloned() else { return };
+        let Some(command) = instance.commands.last() else { return };
         let index = instance.commands.len() - 1;
-        // `registerMarker()`: the light bulb goes on the cursor's line, the next prompt.
-        let line = instance.term.cursor().point.line.0 as i64 + instance.term.history_size() as i64;
-        let builtin = instance.builtin_quick_fixes(&command);
+        let builtin = instance.builtin_quick_fixes(command);
         let selectors = self.extensions.iter()
             .flat_map(|extension| extension.description["contributes"]["terminalQuickFixes"].as_array().into_iter().flatten())
             .filter_map(|entry| Selector::matching(entry, &command.command, command.exit_code));
         let mut requests = Vec::new();
         for selector in selectors {
-            let Some(lines) = instance.lines_for_command(&command, &selector.output) else { continue };
+            let Some(lines) = instance.lines_for_command(command, &selector.output) else { continue };
             let Some(output) = selector.match_output(lines) else { continue };
             requests.push((selector, output));
         }
-        if !command.command.is_empty() {
+        let command_line = command.command.clone();
+        if !command_line.is_empty() {
             self.terminal_view.quick_fixes.shown.remove(&id);
         }
+        if builtin.is_empty() && requests.is_empty() {
+            return;
+        }
         let activations: Vec<_> = requests.iter().map(|(selector, _)| self.host.activate_by_event(&format!("onTerminalQuickFixRequest:{}", selector.id))).collect();
-        let command_line = command.command.clone();
         cx.spawn(async move |workbench, cx| {
             futures::future::join_all(activations).await;
             let mut fixes = builtin;
             for (selector, output) in requests {
                 let Ok(Some((call, extension))) = workbench.update(cx, |workbench, _| {
+                    if !workbench.accepts_terminal_quick_fixes(id, index) {
+                        return None;
+                    }
                     let (_, extension) = workbench.terminal_view.quick_fixes.providers.iter().find(|(provider, _)| *provider == selector.id)?.clone();
                     let command_match = selector.command_line.captures(&command_line)?;
                     let match_result = json!({
@@ -154,27 +157,44 @@ impl Workbench {
                 return;
             }
             let _ = workbench.update(cx, |workbench, cx| {
-                workbench.terminal_view.quick_fixes.shown.insert(id, Shown { command: index, line, fixes: Rc::new(fixes) });
+                if !workbench.accepts_terminal_quick_fixes(id, index) {
+                    return;
+                }
+                workbench.terminal_view.quick_fixes.shown.insert(id, Shown { command: index, fixes: Rc::new(fixes) });
                 cx.notify();
             });
         })
         .detach();
     }
 
+    /// A provider may resolve after Clear or after a newer command finished.
+    fn accepts_terminal_quick_fixes(&self, id: u32, index: usize) -> bool {
+        let Some(instance) = self.terminal_view.instance(id) else { return false };
+        instance.commands.len() == index + 1 && instance.command_row(instance.commands[index].end_line).is_some()
+    }
+
+    /// quickFixAddon.ts `registerMarker()`: the bulb follows the line of D, including
+    /// scrollback cuts between finishing, rendering and accepting a fix.
+    pub(super) fn live_terminal_quick_fixes(&self, id: u32) -> Option<(&Shown, i64)> {
+        let shown = self.terminal_view.quick_fixes.shown.get(&id)?;
+        let instance = self.terminal_view.instance(id)?;
+        let line = instance.command_row(instance.commands.get(shown.command)?.end_line)?;
+        Some((shown, line))
+    }
+
     /// `showMenu`: the action widget with a Quick Fix header and each fix, at the light bulb or (from the keyboard)
     /// at the cursor.
     pub(super) fn show_terminal_quick_fixes(&mut self, at: Option<gpui::Point<f32>>, cx: &mut Context<Self>) {
         let Some(id) = self.terminal_view.active_instance_id() else { return };
-        let Some(shown) = self.terminal_view.quick_fixes.shown.get(&id) else { return };
-        let fixes = shown.fixes.clone();
-        let anchor = at.or_else(|| self.terminal_light_bulb_point(id, shown.line)).unwrap_or_default();
+        let Some((shown, line)) = self.live_terminal_quick_fixes(id) else { return };
+        let anchor = at.or_else(|| self.terminal_light_bulb_point(id, line)).unwrap_or_default();
         let mut items = vec![Item { label: Some(crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/quickFix/browser/quickFixAddon#codeAction.widget.id.quickfix"), "Quick Fix").into_owned()), ..Item::new(ItemKind::Header) }];
         let mut looks = vec![super::code_actions::RowLook { icon: "", color: None, keybinding: None }];
-        for (index, fix) in fixes.iter().enumerate() {
+        for (index, fix) in shown.fixes.iter().enumerate() {
             items.push(Item::action(index, fix.label()));
             looks.push(super::code_actions::RowLook { icon: fix.icon(), color: None, keybinding: None });
         }
-        self.show_terminal_quick_fix_widget(items, looks, Anchor::Point(anchor), id, fixes, cx);
+        self.show_terminal_quick_fix_widget(items, looks, Anchor::Point(anchor), id, shown.command, cx);
     }
 
     /// The light bulb's window point: the left of the pane at the line's row.
@@ -185,22 +205,23 @@ impl Workbench {
     }
 
     /// An accepted fix: a command line goes to the terminal, a URI opens, a port is freed, a command runs.
-    pub(super) fn run_terminal_quick_fix(&mut self, id: u32, fix: &QuickFix, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run_terminal_quick_fix(&mut self, id: u32, command: usize, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((shown, _)) = self.live_terminal_quick_fixes(id).filter(|(shown, _)| shown.command == command) else { return };
+        let Some(fix) = shown.fixes.get(index).cloned() else { return };
         match &fix.fix {
             Fix::Command { command, execute } => self.run_terminal_command(id, command.clone(), *execute, window, cx),
             Fix::Open(uri) => {
                 let outcome = self.execute_command("vscode.open", vec![json!(uri)], window, cx);
                 super::quick_access::show_failure(fix.label(), outcome, window, cx);
             }
-            Fix::FreePort(port) => self.free_port(id, port, window, cx),
+            Fix::FreePort(port) => self.free_port(id, command, port, window, cx),
             Fix::VscodeCommand { id: command, .. } => drop(self.execute_command(command, Vec::new(), window, cx)),
         }
     }
 
     /// terminalInstance.ts `freePortKillProcess` and ptyService.ts: the first process `lsof` lists listening on the
     /// port is killed, then the command line is typed again without running it.
-    fn free_port(&mut self, id: u32, port: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(command_line) = self.terminal_view.quick_fixes.shown.get(&id).and_then(|shown| self.terminal_view.instance(id)?.commands.get(shown.command)).map(|command| command.command.clone()) else { return };
+    fn free_port(&mut self, id: u32, command: usize, port: &str, window: &mut Window, cx: &mut Context<Self>) {
         let port = port.to_owned();
         let killed = cx.background_executor().spawn(async move {
             #[cfg(unix)]
@@ -225,7 +246,13 @@ impl Workbench {
         });
         cx.spawn_in(window, async move |workbench, cx| {
             killed.await;
-            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.run_terminal_command(id, command_line, false, window, cx));
+            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                if !workbench.accepts_terminal_quick_fixes(id, command) {
+                    return;
+                }
+                let Some(instance) = workbench.terminal_view.instance(id) else { return };
+                workbench.run_terminal_command(id, instance.commands[command].command.clone(), false, window, cx);
+            });
         })
         .detach();
     }
@@ -233,13 +260,14 @@ impl Workbench {
     /// `registerMenuItems`: the decoration menu of the command with fixes lists them first, each through a
     /// `_terminal.runQuickFix.<n>` command taking the instance and command index the menu passes.
     pub(super) fn terminal_quick_fix_menu_actions(&mut self, id: u32, command: usize) -> Vec<crate::menus::MenuAction> {
-        let Some(fixes) = self.terminal_view.quick_fixes.shown.get(&id).filter(|shown| shown.command == command).map(|shown| shown.fixes.clone()) else { return Vec::new() };
+        let Some((shown, _)) = self.live_terminal_quick_fixes(id).filter(|(shown, _)| shown.command == command) else { return Vec::new() };
+        let fixes = shown.fixes.clone();
         while self.terminal_view.quick_fixes.menu_commands < fixes.len() {
             let fix_index = self.terminal_view.quick_fixes.menu_commands;
             self.commands.register(format!("_terminal.runQuickFix.{fix_index}"), move |workbench, args, window, cx| {
                 let Some(id) = args.first().and_then(Value::as_u64).map(|id| id as u32) else { return Outcome::done() };
-                let Some(fix) = workbench.terminal_view.quick_fixes.shown.get(&id).and_then(|shown| shown.fixes.get(fix_index).cloned()) else { return Outcome::done() };
-                workbench.run_terminal_quick_fix(id, &fix, window, cx);
+                let Some(command) = args.get(1).and_then(Value::as_u64) else { return Outcome::done() };
+                workbench.run_terminal_quick_fix(id, command as usize, fix_index, window, cx);
                 Outcome::done()
             });
             self.terminal_view.quick_fixes.menu_commands += 1;
@@ -288,6 +316,51 @@ mod tests {
         assert_eq!(fix(json!({ "terminalCommand": "npm run build" })).as_deref(), Some("Run: npm run build"));
         assert_eq!(fix(json!({ "id": "workbench.action.reloadWindow", "title": "Reload" })).as_deref(), Some("Reload"));
         assert_eq!(fix(json!({ "uri": { "scheme": "https", "authority": "x.y", "path": "/z" } })).as_deref(), Some("Open: https://x.y/z"));
+    }
+
+    #[gpui::test]
+    fn git_similar_follows_the_finish_marker_and_cannot_run_after_clear(cx: &mut gpui::TestAppContext) {
+        let (workbench, id, cx) = crate::workbench::terminal_view::tests::workbench_with_extension_terminal(cx);
+        let written = Rc::new(std::cell::RefCell::new(String::new()));
+        let sink = written.clone();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let instance = workbench.terminal_view.instance_mut(id).unwrap();
+            instance.process_input = Some(Box::new(move |data: &str| sink.borrow_mut().push_str(data)));
+            let rows = instance.term.screen_lines();
+            workbench.terminal_data(id, &b"\r\n".repeat(rows), window, cx);
+            // The next prompt starts a row below D, in the same PTY read.
+            let data = concat!(
+                "\x1b]633;A\x07$ \x1b]633;B\x07git sttaus -s\r\n\x1b]633;E;git sttaus -s\x07\x1b]633;C\x07",
+                "The most similar commands are\r\n\tstatus\r\n\tstash\r\n\x1b]633;D;1\x07",
+                "\r\n\x1b]633;A\x07$ \x1b]633;B\x07",
+            );
+            workbench.terminal_data(id, data.as_bytes(), window, cx);
+        });
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let (shown, line) = workbench.live_terminal_quick_fixes(id).expect("Git Similar");
+            assert_eq!(shown.fixes.iter().map(QuickFix::label).collect::<Vec<_>>(), ["Run: git status -s", "Run: git stash -s"]);
+            let instance = workbench.terminal_view.instance(id).unwrap();
+            let history = instance.term.history_size() as i64;
+            assert!(history > 0);
+            assert_eq!(line, history + i64::from(instance.term.cursor().point.line.0) - 1);
+            workbench.terminal_data(id, b"\x1b[3J", window, cx);
+            assert_eq!(workbench.live_terminal_quick_fixes(id).unwrap().1, line - history);
+            assert_eq!(workbench.terminal_quick_fix_menu_actions(id, 0).len(), 2);
+            workbench.show_terminal_quick_fixes(None, cx);
+            assert!(workbench.action_widget_visible());
+
+            workbench.execute_command("workbench.action.terminal.clear", Vec::new(), window, cx);
+            assert!(workbench.live_terminal_quick_fixes(id).is_none());
+            assert!(workbench.terminal_quick_fix_menu_actions(id, 0).is_empty());
+            workbench.execute_command("acceptSelectedCodeAction", Vec::new(), window, cx);
+            workbench.execute_command("_terminal.runQuickFix.0", vec![json!(id), json!(0)], window, cx);
+            workbench.show_terminal_quick_fixes(None, cx);
+            assert!(!workbench.action_widget_visible());
+        });
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(written.borrow().is_empty());
     }
 
     /// A failed `git push` without upstream: the fix shows in the widget (Cmd+.) and accepting it runs the command.
@@ -391,6 +464,21 @@ mod tests {
         cx.executor().advance_clock(std::time::Duration::from_millis(200));
         cx.run_until_parked();
         assert_eq!(*written.borrow(), "npm audit fix\r");
+
+        // The provider is already activated. Erase the next command's D marker
+        // while its request is outstanding and deliver the answer afterwards.
+        workbench.update_in(cx, |workbench, window, cx| {
+            let data = b"\x1b]633;A\x07$ \x1b]633;B\x07npm install\r\n\x1b]633;E;npm install\x07\x1b]633;C\x071 vulnerability\r\n\x1b]633;D;0\x07";
+            workbench.terminal_data(id, data, window, cx);
+        });
+        cx.run_until_parked();
+        let late = messages.try_iter().find(|message| message.method == "$provideTerminalQuickFixes").expect("second provider request");
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.terminal_data(id, b"\x1b[2J", window, cx);
+        });
+        let _ = late.reply.expect("provide call").send(Ok(json!([{ "terminalCommand": "npm audit fix" }])));
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| !workbench.terminal_view.quick_fixes.shown.contains_key(&id)));
     }
 
     /// End-to-end extension integration (#352910): starts the real Bun extension host with the 1.151.0 `vscode.npm`

@@ -88,6 +88,22 @@ fn the_scrollback_limit_hides_older_lines() {
 }
 
 #[test]
+fn eviction_counts_rows_across_page_pruning_wrapping_and_the_alternate_screen() {
+    let mut term = Term::new(4, 4, Config { scrolling_history: 6, ..Config::default() });
+    assert_eq!(term.advance_with_eviction(&b"\r\n".repeat(9)), 0);
+    for _ in 0..1024 {
+        assert_eq!(term.advance_with_eviction(b"\r\n\r\n"), 2);
+        assert_eq!(term.history_size(), 6);
+    }
+    assert_eq!(term.advance_with_eviction(b"12345"), 1, "the fifth cell wraps");
+    assert_eq!(term.advance_with_eviction(b"\x1b[H\x1b[4;1H"), 0, "cursor motion does not scroll");
+    assert_eq!(term.advance_with_eviction(b"\r\n\x1b[?1049h"), 0);
+    assert_eq!(term.advance_with_eviction(&b"\r\n".repeat(100)), 0);
+    assert_eq!(term.advance_with_eviction(b"\x1b[?1049l\r\n"), 2, "one normal row on either side of the switch");
+    assert_eq!(term.advance_with_eviction(&b"\r\n".repeat(100)), 10, "all old rows are gone");
+}
+
+#[test]
 fn queries_get_xterm_js_replies() {
     let mut term = term(80, 24);
     term.set_cell_size(8, 16);

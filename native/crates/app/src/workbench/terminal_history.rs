@@ -169,7 +169,7 @@ impl Workbench {
         for (index, command) in instance.commands.iter().enumerate().rev() {
             // terminalRunRecentQuickPick.ts reads the command detection capability.
             // Erased records still have stable indices but only persisted history can offer them.
-            if command.prompt_line.or(command.command_line).is_none() {
+            if instance.command_start_row(command).is_none() {
                 continue;
             }
             let label = command.command.trim().to_owned();
@@ -347,7 +347,7 @@ impl Workbench {
             self.restore_recent_scroll(cx);
             return;
         };
-        let Some(line) = command.prompt_line.or(command.command_line) else { return };
+        let Some(line) = terminal.command_start_row(command) else { return };
         let saved = &mut self.terminal_view.history.saved_scroll;
         let terminal = self.terminal_view.instances.iter_mut().find(|terminal| terminal.id == instance).expect("found above");
         saved.get_or_insert((instance, terminal.term.display_offset()));
@@ -418,6 +418,43 @@ pub(super) fn collapse_tilde_path(path: Option<&str>, home: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// terminalInstance.ts `runCommand` interrupts pending input before executing a
+    /// selection, even if the buffer lost the start of the wrapped input.
+    #[gpui::test]
+    fn run_recent_interrupts_the_shell_after_the_input_marker_is_erased(cx: &mut gpui::TestAppContext) {
+        let (workbench, id, cx) = crate::workbench::terminal_view::tests::workbench_with_extension_terminal(cx);
+        for clear in [true, false] {
+            let written = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let sink = written.clone();
+            workbench.update_in(cx, |workbench, window, cx| {
+                let instance = workbench.terminal_view.instance_mut(id).unwrap();
+                instance.process_input = Some(Box::new(move |data: &str| sink.borrow_mut().push_str(data)));
+                let (rows, cols) = (instance.term.screen_lines(), instance.term.columns());
+                workbench.terminal_data(id, b"\x1b]633;A\x07$ \x1b]633;B\x07echo safe\r\n\x1b]633;E;echo safe\x07\x1b]633;C\x07\x1b]633;D;0\x07", window, cx);
+                workbench.terminal_data(id, &b"\r\n".repeat(rows), window, cx);
+                let mut input = b"\x1b]633;A\x07$ \x1b]633;B\x07".to_vec();
+                input.extend(std::iter::repeat_n(b'x', rows * cols));
+                if clear {
+                    workbench.terminal_data(id, &input, window, cx);
+                    assert!(!workbench.terminal_view.instance(id).unwrap().prompt_input.value().is_empty());
+                    workbench.execute_command("workbench.action.terminal.clear", Vec::new(), window, cx);
+                } else {
+                    // The erase precedes the first sync of the new input.
+                    input.extend_from_slice(b"\x1b[3J");
+                    workbench.terminal_data(id, &input, window, cx);
+                }
+                assert!(workbench.terminal_view.instance(id).unwrap().prompt_input.has_pending_input());
+                workbench.execute_command("workbench.action.terminal.runRecentCommand", Vec::new(), window, cx);
+                workbench.execute_command("workbench.action.acceptSelectedQuickOpenItem", Vec::new(), window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(*written.borrow(), "\x03");
+            cx.executor().advance_clock(std::time::Duration::from_millis(200));
+            cx.run_until_parked();
+            assert_eq!(*written.borrow(), "\x03echo safe\r");
+        }
+    }
 
     /// xtermTerminal.ts `clearBuffer` invalidates the session commands. An existing
     /// terminalRunRecentQuickPick.ts picker keeps its output actions until it closes.

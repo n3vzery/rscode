@@ -517,6 +517,33 @@ fn command_at(line: i64) -> FinishedCommand {
     FinishedCommand { prompt_line: Some(line), exit_code: Some(0), ..Default::default() }
 }
 
+/// Ghostty saves the nonblank rows to scrollback on Ctrl+L at an OSC 133 prompt.
+/// Apply commandDetectionCapability.ts's viewport cut to the resulting screen.
+#[test]
+fn ctrl_l_keeps_the_commands_that_reach_scrollback_at_a_prompt() {
+    let colors = dark_colors();
+    for capped in [false, true] {
+        let mut instance = small_scrollback_terminal();
+        if capped {
+            instance.process(&b"\r\n".repeat(9), &colors);
+            instance.process(b"\x1b[H", &colors);
+        }
+        instance.process(concat!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07",
+            "\x1b]133;A\x07$ \x1b]133;B\x07",
+        ).as_bytes(), &colors);
+        instance.process(b"\x1b[2", &colors);
+        instance.process(b"J", &colors);
+        let line = instance.command_start_row(&instance.commands[0]).expect("the command moved to history");
+        assert!(line < instance.term.history_size() as i64);
+        assert_eq!(instance.row_text(line), "$ run");
+        assert_eq!(instance.row_text(line + 1), "out");
+        assert_eq!(instance.decorated_commands().first(), Some(&(Some(0), line, Some(0))));
+        instance.process(b"\x1b[3J", &colors);
+        assert_eq!(instance.command_start_row(&instance.commands[0]), None);
+    }
+}
+
 /// commandDetectionCapability.ts `_clearCommandsInViewport`. The cursor can move up between
 /// commands, so a newer command in scrollback cannot hide an older one in the viewport.
 #[test]
@@ -549,8 +576,8 @@ fn erasing_the_display_drops_the_commands_it_covers() {
     instance.navigation_highlight = highlight(0..=history + 1);
     instance.process(b"\x1b[3J", &colors);
     assert_eq!(instance.commands[0].prompt_line, None, "the scrollback line goes with the scrollback");
-    assert_eq!(instance.commands[3].prompt_line, None);
-    assert_eq!(instance.commands[3].executed_line, Some(0), "the surviving line shifts");
+    assert_eq!(instance.command_start_row(&instance.commands[3]), None);
+    assert_eq!(instance.command_row(instance.commands[3].executed_line), Some(0), "the surviving line shifts");
     assert_eq!(instance.current_mark, marks::CurrentMark::Line(1));
     assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(0..=1));
 }
@@ -584,22 +611,23 @@ fn split_and_cancelled_erases_follow_the_parser_and_keep_the_normal_screen() {
 fn repeated_erases_visit_only_the_affected_commands() {
     let colors = dark_colors();
     let mut instance = small_scrollback_terminal();
-    instance.process(b"1\r\n2\r\n3\r\n4\r\n5", &colors);
+    instance.process(&b"\r\n".repeat(9), &colors);
     let history = instance.term.history_size() as i64;
-    assert!(history > 0);
+    assert_eq!(history, 6);
     instance.push_finished_command(command_at(history));
     for _ in 0..4096 {
         instance.push_finished_command(command_at(0));
     }
     instance.process(&b"\x1b[2J".repeat(16 * 1024), &colors);
+    instance.process(b"\x1b[2J\x1b[H\x1b[2J", &colors);
     assert_eq!(instance.erase_visits, 1, "only the first command reached the viewport");
 
     instance.push_finished_command(command_at(history + 1));
     instance.process(&b"\x1b[3J".repeat(16 * 1024), &colors);
-    assert_eq!(instance.erase_visits, 1 + 4096 + 1, "the first 3J shifts live markers, the rest have no scrollback");
-    assert_eq!(instance.commands.last().unwrap().prompt_line, Some(1));
+    assert_eq!(instance.erase_visits, 1 + 4096, "3J shifts the survivor without touching it, the rest have no scrollback");
+    assert_eq!(instance.command_start_row(instance.commands.last().unwrap()), Some(1));
     instance.process(b"\x1b[2J\x1b[2J", &colors);
-    assert_eq!(instance.erase_visits, 1 + 4096 + 1 + 1);
+    assert_eq!(instance.erase_visits, 1 + 4096 + 1);
     assert!(instance.marked_commands.is_empty());
     assert_eq!(instance.commands.len(), 4098, "every record is still addressable");
 }
@@ -641,7 +669,7 @@ fn partial_input_follows_its_prompt_when_scrollback_disappears() {
             3
         };
         assert_eq!(instance.term.history_size(), 0);
-        assert_eq!((instance.current.prompt_line, instance.current.command_line), (Some(row), Some(row)));
+        assert_eq!((instance.command_row(instance.current.prompt_line), instance.command_row(instance.current.command_line)), (Some(row), Some(row)));
         assert!(instance.process(b"ho ok", &colors).input_changed);
         assert_eq!(instance.prompt_input.value(), "echo ok");
         let processed = instance.process(b"\x1b]633;C\x07\x1b]633;D;0\x07", &colors);
@@ -652,7 +680,7 @@ fn partial_input_follows_its_prompt_when_scrollback_disappears() {
         assert_eq!(command.confidence, shell_integration::CONFIDENCE_MEDIUM);
         assert!(!command.is_trusted);
         assert_eq!(finished.command_line, command.command_line);
-        assert_eq!(instance.commands[0].command_line, Some(row));
+        assert_eq!(instance.command_row(instance.commands[0].command_line), Some(row));
     }
 }
 
@@ -662,7 +690,7 @@ fn an_erased_prompt_cannot_lend_confidence_to_a_surviving_command_line() {
     let mut instance = small_scrollback_terminal();
     let processed = instance.process(b"\x1b]633;A\x07prompt\r\n1\r\n2\r\n3\r\n$ \x1b]633;B\x07who\x1b[3J\x1b]633;C\x07", &colors);
     assert_eq!(instance.current.prompt_line, None);
-    assert_eq!(instance.current.command_line, Some(3));
+    assert_eq!(instance.command_row(instance.current.command_line), Some(3));
     let Some(ShellEvent::CommandExecuted(command)) = processed.shell_events.last() else { panic!("missing execution") };
     assert_eq!(command.command_line, "who");
     assert_eq!(command.confidence, shell_integration::CONFIDENCE_LOW);
@@ -675,12 +703,14 @@ fn an_erased_command_start_never_reads_an_unrelated_row_or_loses_the_finish() {
     instance.process(b"\x1b]633;A\x07$ \x1b]633;B\x07old", &colors);
     let erased = instance.process(b"\r\nunrelated\r\n2\r\n3\r\n4\x1b[3J", &colors);
     assert!(erased.input_changed);
-    assert!(instance.prompt_input.value().is_empty());
+    assert_eq!(instance.prompt_input.value(), "old", "the shell can still hold the last observed input");
+    assert!(instance.prompt_input.has_pending_input());
     assert_eq!(instance.current.command_line, None);
     instance.process(b"\x1b]633;C\x07output\x1b]633;D;0\x07", &colors);
     assert_eq!(instance.commands.len(), 1);
     assert!(instance.commands[0].command.is_empty());
     assert_eq!(instance.commands[0].output, "output");
+    assert!(!instance.prompt_input.has_pending_input());
 
     instance.process(b"\x1b]633;A\x07$ \x1b]633;B\x07old\x1b[2J\x1b[H\x1b]633;A\x07$ \x1b]633;B\x07new", &colors);
     assert_eq!(instance.prompt_input.value(), "new", "a redrawn prompt can send B again before C or D");
@@ -739,6 +769,84 @@ fn small_scrollback_terminal() -> TerminalInstance {
 const SMALL_OUTPUT_LIMIT: usize = 10 * 20 * OUTPUT_BYTES_PER_CELL;
 const COMMAND_START: &[u8] = b"\x1b]633;A\x07$ \x1b]633;B\x07run\r\n\x1b]633;C\x07";
 const COMMAND_END: &[u8] = b"\x1b]633;D;0\x07";
+
+/// At the cap, the history length stays at six while A moves from row nine to row five.
+/// The prompt and C end up on opposite sides of the erase boundary.
+#[test]
+fn erases_use_the_rows_left_after_capped_scrollback_evicts_lines() {
+    let colors = dark_colors();
+    for display in [false, true] {
+        let mut instance = small_scrollback_terminal();
+        instance.process(&b"\r\n".repeat(9), &colors);
+        instance.process(COMMAND_START, &colors);
+        instance.process(b"\r\n\r\n\r\n", &colors);
+        assert_eq!(instance.term.history_size(), 6);
+        assert_eq!(instance.decorated_commands(), [(None, 5, None)]);
+        instance.process(COMMAND_END, &colors);
+        assert_eq!(instance.commands[0].command, "run");
+        assert_eq!(instance.decorated_commands(), [(Some(0), 5, Some(0))]);
+        assert_eq!(instance.row_text(5), "$ run");
+        instance.process(if display { b"\x1b[2J" } else { b"\x1b[3J" }, &colors);
+        let command = &instance.commands[0];
+        if display {
+            assert_eq!(instance.decorated_commands(), [(Some(0), 5, Some(0))]);
+            assert_eq!(instance.command_row(command.end_line), None);
+        } else {
+            assert!(instance.decorated_commands().is_empty());
+            assert_eq!(instance.command_start_row(command), None);
+            assert_eq!(instance.command_row(command.executed_line), Some(0));
+            assert_eq!(instance.command_row(command.end_line), Some(3));
+        }
+    }
+}
+
+#[test]
+fn repeated_evictions_visit_only_commands_losing_their_last_marker() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(&b"\r\n".repeat(9), &colors);
+    for _ in 0..128 {
+        instance.process(COMMAND_START, &colors);
+        instance.process(COMMAND_END, &colors);
+    }
+    assert_eq!(instance.commands.len(), 128);
+    assert_eq!(instance.marked_commands.len(), 10, "one more D than A survives");
+    assert_eq!(instance.erase_visits, 118);
+    let marks = instance.decorated_commands();
+    assert_eq!(marks.len(), 9);
+    assert_eq!(marks[0], (Some(119), 0, Some(0)));
+    assert_eq!(marks[8], (Some(127), 8, Some(0)));
+    instance.process(b"\x1b[3J\x1b[3J", &colors);
+    assert_eq!(instance.erase_visits, 124);
+    assert_eq!(instance.decorated_commands(), [(Some(125), 0, Some(0)), (Some(126), 1, Some(0)), (Some(127), 2, Some(0))]);
+    instance.process(b"\x1b[2J\x1b[2J", &colors);
+    assert_eq!(instance.erase_visits, 128);
+    assert!(instance.marked_commands.is_empty());
+    instance.clear();
+    assert!(instance.decorated_commands().is_empty(), "a stale prompt cannot reappear after Clear");
+}
+
+#[test]
+fn active_input_and_navigation_follow_eviction_before_an_erase() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(&b"\r\n".repeat(9), &colors);
+    instance.process(b"\x1b]633;A\x07$ \x1b]633;B\x07run", &colors);
+    instance.current_mark = marks::CurrentMark::Line(9);
+    instance.navigation_highlight = Some(marks::NavigationHighlight { rows: 8..=9, outline_until: Instant::now() });
+    instance.process(b"\r\n\r\n\r\n\r\n\x1b[2J", &colors);
+    assert_eq!(instance.current_mark, marks::CurrentMark::Line(5));
+    assert_eq!(instance.navigation_highlight.as_ref().map(|highlight| highlight.rows.clone()), Some(4..=5));
+    assert_eq!(instance.command_row(instance.current.command_line), Some(5));
+    let processed = instance.process(b"\x1b]633;C\x07", &colors);
+    let Some(ShellEvent::CommandExecuted(command)) = processed.shell_events.last() else { panic!("missing execution") };
+    assert_eq!(command.command_line, "run");
+    instance.process(b"\x1b[3J", &colors);
+    assert_eq!(instance.current_mark, marks::CurrentMark::Top);
+    assert!(instance.navigation_highlight.is_none());
+    assert_eq!(instance.current.command_line, None);
+    assert!(instance.decorated_commands().is_empty());
+}
 
 /// The commands' outputs together are the end of all that the commands printed, cut at the limit alone.
 #[test]
